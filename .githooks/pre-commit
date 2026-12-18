@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+set -eu
+
+# gitleaks: block secrets and IP addresses from entering history (fail-closed)
+command -v gitleaks >/dev/null 2>&1 || {
+  echo "pre-commit: BLOCKED - gitleaks not installed" >&2
+  echo "  Install: go install github.com/zricethezav/gitleaks/v8@latest" >&2
+  exit 1
+}
+gitleaks protect --staged -c .gitleaks.toml --redact --no-banner
+
+node --test npm/ledger/test/ledger.test.js
+
+# Block commit on vanguard structure/config fatal errors (bit 1); dirty (bit 4)
+# is expected while staging a commit before `vanguard observe`.
+set +e
+vanguard check --format json >/dev/null
+vg_rc=$?
+set -e
+if [ $((vg_rc & 1)) -ne 0 ]; then
+  echo "pre-commit: BLOCKED - vanguard structure/config error (exit $vg_rc)" >&2
+  vanguard check --format text >&2
+  exit 1
+fi

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-vanguard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install vanguard CLI
+        run: |
+          npm install -g @vanguard-lint/vanguard-spec
+          find "$(npm root -g)/@vanguard-lint" -path '*/bin/vanguard' -exec chmod +x {} +
+
+      - name: Run Ledger test suite
+        run: node --test npm/ledger/test/ledger.test.js
+
+      - name: Check vanguard spec structure and freshness
+        run: vanguard check --format json --run-bindings

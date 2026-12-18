@@ -1,0 +1,11 @@
+# vanguard store — ledger specification configuration
+version: 1
+discovery:
+  include:
+    - "**/*.md"
+    - "**/*.yaml"
+bindings:
+  ledger-tests:
+    cmd: ["node", "--test", "npm/ledger/test/ledger.test.js"]
+    cwd: "target"
+    timeout: "120s"

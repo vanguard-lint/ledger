@@ -1,0 +1,11 @@
+# Transient Ledger runtime databases
+.ledger/
+*.db
+*.db-wal
+*.db-shm
+*.tgz
+
+# Node and build artifacts
+node_modules/
+dist/
+build/

@@ -1,0 +1,28 @@
+{
+  "name": "@vanguard-lint/ledger",
+  "version": "0.1.0",
+  "description": "Event-sourced SQLite work ledger for multi-agent workflows",
+  "main": "lib/index.js",
+  "bin": {
+    "ledger": "bin/ledger.js"
+  },
+  "files": [
+    "README.md",
+    "bin/ledger.js",
+    "lib/**"
+  ],
+  "scripts": {
+    "test": "node --test test/ledger.test.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vanguard-lint/ledger.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -1,0 +1,214 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { LedgerStore } = require('./store');
+const { ERROR_CODES, LedgerError } = require('./validation');
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const cmd = args[0];
+  const flags = {};
+  for (let i = 1; i < args.length; i++) {
+    const token = args[i];
+    if (token.startsWith('--')) {
+      const key = token.slice(2);
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i += 1;
+      }
+    }
+  }
+  return { cmd, flags };
+}
+
+function parseActorFlag(raw) {
+  if (!raw || typeof raw !== 'string' || !raw.includes(':')) {
+    throw new LedgerError(
+      ERROR_CODES.INVALID_INPUT,
+      '--actor must use <type>:<id> format (e.g. node:planner or user:alice)'
+    );
+  }
+  const idx = raw.indexOf(':');
+  return { type: raw.slice(0, idx), id: raw.slice(idx + 1) };
+}
+
+function parseJsonFlag(flags) {
+  if (flags.file) {
+    return JSON.parse(fs.readFileSync(flags.file, 'utf8'));
+  }
+  if (flags.json) {
+    return JSON.parse(flags.json);
+  }
+  throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'provide --json <payload> or --file <path>');
+}
+
+function printHelp() {
+  process.stdout.write(
+    [
+      'ledger — event-sourced SQLite work ledger for multi-agent workflows',
+      '',
+      'Commands:',
+      '  init           --db <path>',
+      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>]',
+      '  grant          --db <path> --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
+      '  read           --db <path> --ledger <id> [--include-archived] [--include-deprecated] [--include-events] [--status <s>] [--assignee <node>]',
+      '  add-column     --db <path> --ledger <id> --actor <type:id> --key <idem> [--attempt 1] --json <obj>',
+      '  update-column  --db <path> --ledger <id> --actor <type:id> --key <idem> [--attempt 1] --json <obj>',
+      '  add-items      --db <path> --ledger <id> --actor <type:id> --key <idem> [--attempt 1] --json <array>',
+      '  update-item    --db <path> --ledger <id> --actor <type:id> --key <idem> [--attempt 1] --item <id> --json <obj>',
+      '  close          --db <path> --ledger <id>',
+      '  replay         --db <path> --ledger <id>',
+      '  export         --db <path> --ledger <id> --format markdown|csv [--out <path>] [--include-archived] [--include-deprecated] [--status <s>] [--assignee <node>]',
+      '',
+    ].join('\n')
+  );
+}
+
+function runCli(argv = process.argv) {
+  const { cmd, flags } = parseArgs(argv);
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    printHelp();
+    return 0;
+  }
+
+  const dbPath = flags.db || '.ledger/ledger.db';
+  let store;
+  try {
+    store = new LedgerStore(dbPath);
+    const attempt = flags.attempt ? Number(flags.attempt) : 1;
+
+    switch (cmd) {
+      case 'init': {
+        process.stdout.write(`${JSON.stringify({ ok: true, db: dbPath })}\n`);
+        return 0;
+      }
+      case 'create': {
+        const ledger = store.createLedger({
+          workflow_id: flags.workflow,
+          run_id: flags.run,
+          name: flags.name || 'main',
+          project_id: flags.project || null,
+        });
+        process.stdout.write(`${JSON.stringify(ledger)}\n`);
+        return 0;
+      }
+      case 'grant': {
+        const grant = store.grantNode(flags.ledger, {
+          node_id: flags.node,
+          can_add_item: Boolean(flags['can-add-item']),
+          update_scope: flags['update-scope'] || 'none',
+          can_add_column: Boolean(flags['can-add-column']),
+        });
+        process.stdout.write(`${JSON.stringify(grant)}\n`);
+        return 0;
+      }
+      case 'read': {
+        const data = store.ledgerRead({
+          ledger_id: flags.ledger,
+          include_archived: Boolean(flags['include-archived']),
+          include_deprecated_columns: Boolean(flags['include-deprecated']),
+          include_events: Boolean(flags['include-events']),
+          status: flags.status,
+          assignee_node_id: flags.assignee,
+        });
+        process.stdout.write(`${JSON.stringify(data)}\n`);
+        return 0;
+      }
+      case 'add-column': {
+        const payload = parseJsonFlag(flags);
+        const res = store.ledgerAddColumn({
+          ledger_id: flags.ledger,
+          actor: parseActorFlag(flags.actor),
+          idempotency_key: flags.key,
+          attempt,
+          ...payload,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      case 'update-column': {
+        const payload = parseJsonFlag(flags);
+        const res = store.ledgerUpdateColumn({
+          ledger_id: flags.ledger,
+          actor: parseActorFlag(flags.actor),
+          idempotency_key: flags.key,
+          attempt,
+          ...payload,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      case 'add-items': {
+        const items = parseJsonFlag(flags);
+        const res = store.ledgerAddItems({
+          ledger_id: flags.ledger,
+          actor: parseActorFlag(flags.actor),
+          idempotency_key: flags.key,
+          attempt,
+          items,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      case 'update-item': {
+        const payload = parseJsonFlag(flags);
+        const res = store.ledgerUpdateItem({
+          ledger_id: flags.ledger,
+          actor: parseActorFlag(flags.actor),
+          idempotency_key: flags.key,
+          attempt,
+          item_id: flags.item || payload.item_id,
+          ...payload,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      case 'close': {
+        const ledger = store.closeLedger(flags.ledger);
+        process.stdout.write(`${JSON.stringify(ledger)}\n`);
+        return 0;
+      }
+      case 'replay': {
+        const report = store.replayLedger(flags.ledger);
+        process.stdout.write(`${JSON.stringify(report)}\n`);
+        return report.ok ? 0 : 2;
+      }
+      case 'export': {
+        const output = store.exportLedger({
+          ledger_id: flags.ledger,
+          format: flags.format || 'markdown',
+          include_archived: Boolean(flags['include-archived']),
+          include_deprecated_columns: Boolean(flags['include-deprecated']),
+          status: flags.status,
+          assignee_node_id: flags.assignee,
+        });
+        if (flags.out) {
+          const outPath = path.resolve(flags.out);
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, output, 'utf8');
+          process.stdout.write(`${JSON.stringify({ ok: true, out: flags.out, format: flags.format || 'markdown' })}\n`);
+        } else {
+          process.stdout.write(output);
+        }
+        return 0;
+      }
+      default:
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, `unknown command: ${cmd}`);
+    }
+  } catch (err) {
+    const out =
+      err instanceof LedgerError
+        ? err.toJSON()
+        : { error: 'internal_error', message: err.message };
+    process.stderr.write(`${JSON.stringify(out)}\n`);
+    return 1;
+  } finally {
+    if (store) store.close();
+  }
+}
+
+module.exports = { runCli };

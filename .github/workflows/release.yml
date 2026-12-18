@@ -1,0 +1,101 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install vanguard CLI
+        run: |
+          npm install -g @vanguard-lint/vanguard-spec
+          find "$(npm root -g)/@vanguard-lint" -path '*/bin/vanguard' -exec chmod +x {} +
+
+      - name: Run Ledger tests
+        run: node --test npm/ledger/test/ledger.test.js
+
+      - name: Check vanguard store
+        run: vanguard check --format json --run-bindings
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      - name: Extract the tag annotation as release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_sha="$(git ls-remote origin "refs/tags/${GITHUB_REF_NAME}" | cut -f1)"
+          curl -sf -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" \
+            | jq -er '.message' > release_notes.md
+          [ -s release_notes.md ] || { echo "release: no annotation on ${GITHUB_REF_NAME} - refusing to publish" >&2; exit 1; }
+
+      - name: Stamp version and pack tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          chmod +x npm/ledger/bin/ledger.js
+          jq --arg v "$version" '.version = $v' npm/ledger/package.json > npm/ledger/package.json.tmp
+          mv npm/ledger/package.json.tmp npm/ledger/package.json
+          mkdir -p dist
+          (cd npm/ledger && npm pack --pack-destination ../../dist)
+          (cd dist && for f in *.tgz; do sha256sum "$f" > "$f.sha256"; done)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+
+      - name: Set the release body from the tag annotation
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_id="$(curl -sf -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" | jq -er '.id')"
+          jq -n --rawfile body release_notes.md '{body: $body}' \
+            | curl -sf -X PATCH \
+              -H "Authorization: Bearer ${{ github.token }}" \
+              -H "Accept: application/vnd.github+json" \
+              -d @- \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}" > /dev/null
+
+      - name: Publish @vanguard-lint/ledger to npm
+        working-directory: npm/ledger
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if npm view "@vanguard-lint/ledger@${version}" version >/dev/null 2>&1; then
+            echo "release: @vanguard-lint/ledger@${version} already published on npm - skipping"
+          else
+            npm publish --access public
+          fi
