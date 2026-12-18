@@ -101,7 +101,33 @@ The Harness executes this deterministic sequence per evolution run:
    - If any item was reopened or vetoed and `round < max_rounds`, increment `round` and return to Step 4.
    - If `round >= max_rounds` or `max_reopens` is exceeded, halt and escalate to a human (`user`) with `ledger export --format markdown`.
 
-## 5. Failure Modes and Enforcement Map
+## 5. Autonomous Multi-Orchestrator Loop (Headless Harnesses)
+
+Headless CLI harnesses (`opencode run`, `claude -p`, `codex exec`) execute a single turn and exit. To run genuine adversarial coordination without a human or bootstrap agent manually stepping every turn — and without collapsing governance back into a single god-orchestrator — the Harness spawns **N independent resident role loops** in parallel, each bound to its own `LEDGER_SECRET` and waking reactively via `ledger watch --once`.
+
+### Independent Role Loops
+
+Each governance seat runs its own lightweight shell or Python loop until `ledger.status == 'closed'` or `round >= max_rounds`:
+
+1. **`planner-loop`**:
+   - Turn 1: creates items with `blocked_by`, spawns bounded `worker` turns, and once all items reach `done`, broadcasts `ledger send --to '*' --kind decision --body 'ready_for_audit'`.
+   - Wait: blocks on `ledger watch --once --since-seq <cursor> --timeout 300`.
+   - Subsequent wakes: if woken by a `conflict` message or reopened item, dispatches fix `worker` turns and re-broadcasts `ready_for_audit`; once no open items remain, casts `ledger close-vote --vote approve`.
+2. **`auditor-loop`** (one independent loop per adversary role, e.g. `spec-auditor`, `cutter-auditor`):
+   - Wait: blocks on `ledger watch --once --since-seq <cursor> --timeout 300`.
+   - Wake: on `ready_for_audit`, runs a fresh-context headless turn to inspect the diff against `SPEC.md`, the Oracle output, and simplicity rules.
+   - Verdict: either writes `fail` to its `owner` column, reopens affected items, casts `close-vote --vote veto --reason "<citation>"`, and sends `conflict` to `planner` (waking `planner-loop`), or writes `pass` and casts `close-vote --vote approve`.
+3. **`steward-loop`**:
+   - Periodically checks `ledger seats` and `ledger read` (or wakes on `conflict`).
+   - Recovers expired or stalled `worker` seats (`release` + `unassign`), enforces `max_rounds` and `max_reopens`, and runs `ledger close` followed by `ledger replay` as soon as `quorum.satisfied` is `true`.
+
+### Process Hygiene and Bootstrap Handoff
+
+- **No manual turn stepping**: Once the bootstrap script runs `ledger create`, joins seats, and launches the N role loops, the bootstrap agent must stop and enter read-only observation; it never manually steps turns for `planner` or `auditor`.
+- **Process-group isolation**: Every headless agent invocation must run in its own process group (`setsid`) with a hard timeout (`timeout --kill-after=10s <seconds>`). On cancellation or timeout, the loop kills the entire process group so no orphan agent process continues mutating files or consuming quota.
+- **Parallel workspace isolation**: Concurrent `worker` turns should execute in separate `git worktree` directories and merge only after passing the Oracle ratchet.
+
+## 6. Failure Modes and Enforcement Map
 
 | Failure mode | Enforcing actor | Mechanism |
 | --- | --- | --- |
@@ -113,4 +139,5 @@ The Harness executes this deterministic sequence per evolution run:
 | Unbounded debate loop | Harness | `max_reopens` and `max_rounds` hard stop |
 | Over-engineering / bloat | `cutter-auditor` | Independent `veto` on unnecessary complexity |
 | Crashed worker holds seat | `steward` + Ledger | Bounded TTL expiry + `release` + `unassign` |
+| Orphan headless agent process | Role loop | `setsid` process group + `timeout --kill-after=10s` |
 | Crashed governance seat | Human (`user`) | `ledger release --force-actor user:<id>` |
