@@ -28,6 +28,7 @@ const ERROR_CODES = Object.freeze({
   SEAT_EXPIRED: 'seat_expired',
   ITEM_BLOCKED_BY_DEPENDENCY: 'item_blocked_by_dependency',
   INBOX_FULL: 'inbox_full',
+  UNKNOWN_RECIPIENT: 'unknown_recipient',
 });
 
 class LedgerError extends Error {

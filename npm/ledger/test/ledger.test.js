@@ -1363,3 +1363,38 @@ test('24. CLI ledger watch --once wakes up and exits 0 as soon as a new message 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('25. sendMessage rejects unknown recipients (e.g. file names) with unknown_recipient and known_nodes', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_rcpt', run_id: 'r1', room_mode: 'team' });
+    const p1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'peer-a', ttl_sec: 120 });
+    store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'peer-b', ttl_sec: 120 });
+
+    assert.throws(
+      () =>
+        store.sendMessage({
+          ledger_id: ledger.ledger_id,
+          seat_secret: p1.seat_secret,
+          to_node_id: 'SPEC.md',
+          kind: 'decision',
+          body: 'Should bounce',
+        }),
+      (err) =>
+        err.code === ERROR_CODES.UNKNOWN_RECIPIENT &&
+        Array.isArray(err.details.known_nodes) &&
+        err.details.known_nodes.includes('peer-b')
+    );
+
+    const ok = store.sendMessage({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      to_node_id: 'peer-b',
+      kind: 'decision',
+      body: 'Valid recipient',
+    });
+    assert.equal(ok.message.to_node_id, 'peer-b');
+  } finally {
+    store.close();
+  }
+});

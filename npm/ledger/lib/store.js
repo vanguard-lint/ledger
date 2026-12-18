@@ -152,10 +152,16 @@ class LedgerStore {
   }
 
   _getKnownNodes(ledgerId) {
-    const rows = this.db
+    const grantRows = this.db
       .prepare('SELECT node_id FROM ledger_grant WHERE ledger_id = ?')
       .all(ledgerId);
-    return new Set(rows.map((r) => r.node_id));
+    const seatRows = this.db
+      .prepare('SELECT node_id FROM ledger_seat WHERE ledger_id = ?')
+      .all(ledgerId);
+    const nodes = new Set();
+    for (const r of grantRows) nodes.add(r.node_id);
+    for (const r of seatRows) nodes.add(r.node_id);
+    return nodes;
   }
 
   _getItemCodes(ledgerId) {
@@ -710,6 +716,14 @@ class LedgerStore {
       }
 
       if (to_node_id !== '*') {
+        const knownNodes = this._getKnownNodes(ledger_id);
+        if (!knownNodes.has(to_node_id)) {
+          throw new LedgerError(
+            ERROR_CODES.UNKNOWN_RECIPIENT,
+            `unknown recipient "${to_node_id}": must be "*" or a registered node in this ledger`,
+            { to_node_id, known_nodes: [...knownNodes].sort() }
+          );
+        }
         const unreadBytesRow = this.db
           .prepare(
             `SELECT COALESCE(SUM(LENGTH(CAST(m.body AS BLOB))), 0) AS total_bytes

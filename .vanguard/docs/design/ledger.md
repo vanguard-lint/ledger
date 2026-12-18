@@ -397,7 +397,7 @@ Seat rules:
 Agents coordinate across parallel tasks via an append-only room mailbox without mutating `ledger_item.version`:
 
 - **Message kinds**: `info`, `question`, `conflict`, `decision`.
-- **Addressing**: `to_node_id` targets a specific `node_id` or `*` (room broadcast). In `orchestrator` rooms, broadcast (`*`) requires `leader` or `can_add_item = 1` (else `permission_denied`); in `team` rooms, all peers may broadcast.
+- **Addressing**: `to_node_id` targets a registered `node_id` (present in `ledger_seat` or `ledger_grant`) or `*` (room broadcast). Sending to an unknown `node_id` fails with `unknown_recipient` and returns `details.known_nodes`. In `orchestrator` rooms, broadcast (`*`) requires `leader` or `can_add_item = 1` (else `permission_denied`); in `team` rooms, all peers may broadcast.
 - **Bounds**: `body` is 1..32,768 UTF-8 bytes; each non-broadcast recipient holds at most 262,144 unacknowledged bytes (else `inbox_full`).
 - **Delivery and wakeup**: Agents pull unread messages by monotonic cursor (`since_seq`), receive an `unread_messages` count piggybacked on `ledger_update_item` and `renewSeat`, acknowledge messages per-node in `ledger_message_ack`, or run `ledger watch --once` as a background task that exits `0` as soon as a matching message arrives.
 
@@ -480,6 +480,7 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 | `seat_expired` | Presented `seat_secret` belongs to a released or TTL-expired seat |
 | `item_blocked_by_dependency` | Item cannot be claimed or started while a `blocked_by` item is not `done` |
 | `inbox_full` | Target recipient has exceeded 262,144 unacknowledged bytes in `ledger_message` |
+| `unknown_recipient` | Target `to_node_id` is neither `*` nor a known node in `ledger_seat` or `ledger_grant` |
 
 ## 12. Verification Suite
 
