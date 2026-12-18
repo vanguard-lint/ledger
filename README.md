@@ -14,6 +14,8 @@
   ·
   <a href=".vanguard/docs/modules/engine.md">ENGINE</a>
   ·
+  <a href=".vanguard/docs/principles/adversarial-evolution.md">PRINCIPLES</a>
+  ·
   <a href="skills/ledger/SKILL.md"><strong>SKILL</strong></a>
 </p>
 
