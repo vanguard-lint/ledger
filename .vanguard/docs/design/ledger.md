@@ -388,7 +388,7 @@ A ledger optionally operates in seat-managed mode supporting two room topologies
 Seat rules:
 
 1. **Hashed secrets**: `joinSeat` generates a random `seat_secret` (`lsec_` prefix), stores only `SHA-256(seat_secret)` in `ledger_seat.secret_hash`, and returns the plaintext `seat_secret` once.
-2. **TTL bounds**: Every `worker` seat requires an integer `ttl_sec` within `[10, ledger.max_ttl_sec]` (else `invalid_ttl`). `renewSeat` extends `expires_at` by `ttl_sec`. Stale worker seats (`expires_at <= now`) are marked released (`released_by = 'ttl_expired'`) at the start of any seat or write transaction.
+2. **TTL bounds**: Every `worker` seat requires an integer `ttl_sec` within `[10, ledger.max_ttl_sec]` (else `invalid_ttl`). `renewSeat` extends `expires_at` by `ttl_sec`. Stale worker seats (`Date.parse(expires_at) <= now`) are marked released (`released_by = 'ttl_expired'`) and persisted before evaluating seat-authenticated writes or inbox reads.
 3. **Seat authentication**: On any ledger that has at least one `ledger_seat` row, every `node` write must present an active `seat_secret`. Missing or unknown secrets fail with `invalid_seat_secret`; expired or released secrets fail with `seat_expired`; presenting a secret belonging to a different `actor.id` fails with `permission_denied`.
 4. **Release paths**: A seat can be released by its own holder (`seat_secret`), by the active `leader` (`seat_secret` + `target_node_id`), or by a host `user`/`system` override (`force_actor` + `target_node_id`, including recovering from a crashed leader).
 

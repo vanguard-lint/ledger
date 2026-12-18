@@ -242,22 +242,49 @@ class LedgerStore {
     return map;
   }
 
+  _isSeatExpired(seat, nowMs = this._now()) {
+    if (!seat) return true;
+    if (seat.released_at !== null) return true;
+    if (seat.expires_at !== null) {
+      const expMs = Date.parse(seat.expires_at);
+      if (!Number.isNaN(expMs) && expMs <= nowMs) return true;
+    }
+    return false;
+  }
+
   _expireStaleSeatsInTx(ledgerId, nowStr) {
-    this.db
+    const nowMs = Date.parse(nowStr);
+    const active = this.db
       .prepare(
-        `UPDATE ledger_seat
-            SET released_at = expires_at,
-                released_by = 'ttl_expired'
-          WHERE ledger_id = ?
-            AND released_at IS NULL
-            AND expires_at IS NOT NULL
-            AND expires_at <= ?`
+        `SELECT seat_id, expires_at
+           FROM ledger_seat
+          WHERE ledger_id = ? AND released_at IS NULL AND expires_at IS NOT NULL`
       )
-      .run(ledgerId, nowStr);
+      .all(ledgerId);
+    const expireStmt = this.db.prepare(
+      `UPDATE ledger_seat
+          SET released_at = ?,
+              released_by = 'ttl_expired'
+        WHERE seat_id = ? AND released_at IS NULL`
+    );
+    for (const row of active) {
+      const expMs = Date.parse(row.expires_at);
+      if (!Number.isNaN(expMs) && expMs <= nowMs) {
+        expireStmt.run(row.expires_at, row.seat_id);
+      }
+    }
+  }
+
+  _sweepExpiredSeats(ledgerId) {
+    const nowStr = this._nowIso();
+    this._withWriteTx(() => {
+      this._expireStaleSeatsInTx(ledgerId, nowStr);
+    });
   }
 
   _resolveActorWithSeatInTx(ledgerId, actor, seatSecret, nowStr) {
     this._expireStaleSeatsInTx(ledgerId, nowStr);
+    const nowMs = Date.parse(nowStr);
     const hasSeats = Boolean(
       this.db.prepare('SELECT 1 FROM ledger_seat WHERE ledger_id = ? LIMIT 1').get(ledgerId)
     );
@@ -280,10 +307,10 @@ class LedgerStore {
       if (!seat) {
         throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
       }
-      if (seat.released_at !== null) {
+      if (this._isSeatExpired(seat, nowMs)) {
         throw new LedgerError(
           ERROR_CODES.SEAT_EXPIRED,
-          `seat "${seat.seat_id}" is no longer active (${seat.released_by || 'released'})`
+          `seat "${seat.seat_id}" is no longer active (${seat.released_by || 'ttl_expired'})`
         );
       }
       if (actor !== undefined && actor !== null) {
@@ -305,6 +332,7 @@ class LedgerStore {
   _executeIdempotentWrite({ ledgerId, actor, seatSecret = undefined, idempotencyKey, attempt = 1, op, requestPayload, execute }) {
     validateIdempotency(idempotencyKey, attempt);
     const requestHash = hashRequest(op, requestPayload);
+    this._sweepExpiredSeats(ledgerId);
 
     return this._withWriteTx(() => {
       const ledger = this._getLedgerOrThrow(ledgerId);
@@ -688,6 +716,7 @@ class LedgerStore {
       );
     }
 
+    this._sweepExpiredSeats(ledger_id);
     return this._withWriteTx(() => {
       const ledger = this._getLedgerOrThrow(ledger_id);
       if (ledger.status === 'closed') {
@@ -790,11 +819,18 @@ class LedgerStore {
     let targetNodeId = node_id;
 
     if (!targetNodeId && seat_secret) {
+      this._sweepExpiredSeats(ledger_id);
       const seat = this.db
-        .prepare('SELECT node_id FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
         .get(ledger_id, hashSecret(seat_secret));
       if (!seat) {
         throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
+      }
+      if (this._isSeatExpired(seat, this._now())) {
+        throw new LedgerError(
+          ERROR_CODES.SEAT_EXPIRED,
+          `seat "${seat.seat_id}" is no longer active (${seat.released_by || 'ttl_expired'})`
+        );
       }
       targetNodeId = seat.node_id;
     }

@@ -1398,3 +1398,66 @@ test('25. sendMessage rejects unknown recipients (e.g. file names) with unknown_
     store.close();
   }
 });
+
+test('26. expired worker seat persists ttl_expired and rejects updateItem, sendMessage, and readInbox', () => {
+  let fakeNow = Date.parse('2026-12-18T05:00:00.000Z');
+  const store = new LedgerStore(':memory:', { now: () => fakeNow });
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_exp', run_id: 'r1', room_mode: 'orchestrator' });
+    const leader = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'lead' });
+    const w1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', ttl_sec: 1800 });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: leader.seat_secret,
+      idempotency_key: 'add-exp',
+      items: [{ title: 'Task', assignee_node_id: 'w1' }],
+    });
+
+    // Advance past TTL (1801s)
+    fakeNow += 1801 * 1000;
+
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: w1.seat_secret,
+          idempotency_key: 'upd-exp',
+          item_id: items[0].item_id,
+          expected_version: 1,
+          set: { status: 'doing' },
+        }),
+      (err) => err.code === ERROR_CODES.SEAT_EXPIRED
+    );
+
+    // Expiration persisted even though write rolled back
+    const seatRow = store.db
+      .prepare('SELECT released_at, released_by FROM ledger_seat WHERE seat_id = ?')
+      .get(w1.seat.seat_id);
+    assert.equal(seatRow.released_by, 'ttl_expired');
+    assert.ok(seatRow.released_at);
+
+    assert.throws(
+      () =>
+        store.sendMessage({
+          ledger_id: ledger.ledger_id,
+          seat_secret: w1.seat_secret,
+          to_node_id: 'lead',
+          kind: 'info',
+          body: 'Should fail after TTL',
+        }),
+      (err) => err.code === ERROR_CODES.SEAT_EXPIRED
+    );
+
+    assert.throws(
+      () =>
+        store.readInbox({
+          ledger_id: ledger.ledger_id,
+          seat_secret: w1.seat_secret,
+        }),
+      (err) => err.code === ERROR_CODES.SEAT_EXPIRED
+    );
+  } finally {
+    store.close();
+  }
+});
