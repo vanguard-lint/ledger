@@ -1546,3 +1546,68 @@ test('27. required_for_done rejects empty/whitespace strings and empty multi_enu
     store.close();
   }
 });
+
+test('28. createLedger pre-seeds required_for_done columns in team mode before any peer joins', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_preseed',
+      run_id: 'r1',
+      room_mode: 'team',
+      columns: [
+        {
+          key: 'dod_evidence',
+          label: 'DoD Evidence',
+          type: 'text',
+          description: 'Test command and result',
+          required_for_done: true,
+        },
+      ],
+    });
+
+    const p1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'peer-a', ttl_sec: 120 });
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'add-1',
+      items: [{ title: 'Implement refund', assignee_node_id: 'peer-a' }],
+    });
+
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'u-doing',
+      item_id: items[0].item_id,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+
+    // Peer cannot mark done without pre-seeded dod_evidence
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: p1.seat_secret,
+          idempotency_key: 'u-done-fail',
+          item_id: items[0].item_id,
+          expected_version: 2,
+          set: { status: 'done' },
+        }),
+      (err) => err.code === ERROR_CODES.MISSING_REQUIRED_COLUMN
+    );
+
+    // Succeeds once dod_evidence is provided
+    const done = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'u-done-ok',
+      item_id: items[0].item_id,
+      expected_version: 2,
+      set: { status: 'done', ext: { dod_evidence: 'pytest 23 passed' } },
+    });
+    assert.equal(done.item.status, 'done');
+    assert.equal(store.replayLedger(ledger.ledger_id).ok, true);
+  } finally {
+    store.close();
+  }
+});

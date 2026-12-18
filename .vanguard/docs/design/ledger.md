@@ -446,7 +446,7 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 
 ## 10. Ledger Lifecycle
 
-- A ledger opens with `status = 'open'` when a workflow run starts.
+- A ledger opens with `status = 'open'` when a workflow run starts. `createLedger` may pre-seed `columns` (recorded under `system:bootstrap`) so quality gates such as `dod_evidence` (`required_for_done = 1`) are active before any agent joins.
 - Pausing for human input (`NEEDS_CONTEXT`), failing, or interrupting a run keeps the ledger `open` so retries and resumes continue writing.
 - Closing a ledger (`status = 'closed'`, `closed_at` set) occurs only when a run completes or is explicitly cancelled.
 - On a `closed` ledger, new write requests fail with `ledger_closed`, idempotent retries of previously recorded `(actor, idempotency_key, attempt)` return their stored `response`, and `ledger_read` remains available.

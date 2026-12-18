@@ -66,7 +66,7 @@ function printHelp() {
       '',
       'Commands:',
       '  init           --db <path>',
-      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team] [--max-seats <n>] [--max-ttl <sec>]',
+      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team] [--max-seats <n>] [--max-ttl <sec>] [--columns-json <array> | --columns-file <path>]',
       '  grant          --db <path> --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
       '  join           --db <path> --ledger <id> --node <id> [--role auto|leader|worker] [--ttl 300]',
       '  renew          --db <path> --ledger <id> [--secret <token>] [--ttl <sec>]',
@@ -108,6 +108,12 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'create': {
+        let columns = [];
+        if (flags['columns-file']) {
+          columns = JSON.parse(fs.readFileSync(flags['columns-file'], 'utf8'));
+        } else if (flags['columns-json']) {
+          columns = JSON.parse(flags['columns-json']);
+        }
         const ledger = store.createLedger({
           workflow_id: flags.workflow,
           run_id: flags.run,
@@ -116,6 +122,7 @@ async function runCli(argv = process.argv) {
           room_mode: flags['room-mode'] || 'orchestrator',
           max_seats: flags['max-seats'] !== undefined ? Number(flags['max-seats']) : null,
           max_ttl_sec: flags['max-ttl'] !== undefined ? Number(flags['max-ttl']) : 1800,
+          columns,
         });
         process.stdout.write(`${JSON.stringify(ledger)}\n`);
         return 0;

@@ -415,6 +415,7 @@ class LedgerStore {
     max_seats = null,
     max_ttl_sec = 1800,
     grants = [],
+    columns = [],
   }) {
     if (typeof workflow_id !== 'string' || !workflow_id.trim()) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'workflow_id is required');
@@ -431,6 +432,12 @@ class LedgerStore {
     if (!Number.isInteger(max_ttl_sec) || max_ttl_sec < 10 || max_ttl_sec > 86400) {
       throw new LedgerError(ERROR_CODES.INVALID_TTL, 'max_ttl_sec must be an integer between 10 and 86400');
     }
+    if (!Array.isArray(columns)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'columns must be an array');
+    }
+    if (columns.length > 20) {
+      throw new LedgerError(ERROR_CODES.COLUMN_LIMIT_EXCEEDED, 'cannot pre-seed more than 20 columns');
+    }
     return this._withWriteTx(() => {
       const ledgerId = generateUlid('lg_');
       const createdAt = this._nowIso();
@@ -445,6 +452,119 @@ class LedgerStore {
       for (const g of grants) {
         this._upsertGrantInTx(ledgerId, g);
       }
+
+      if (columns.length > 0) {
+        const seenKeys = new Set();
+        const preparedCols = [];
+        let pos = 0;
+        let seq = 0;
+        for (const col of columns) {
+          if (!col || typeof col !== 'object') {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'each column must be an object');
+          }
+          validateColumnKey(col.key);
+          if (seenKeys.has(col.key)) {
+            throw new LedgerError(ERROR_CODES.COLUMN_CONFLICT, `duplicate pre-seeded column key "${col.key}"`);
+          }
+          seenKeys.add(col.key);
+          if (typeof col.label !== 'string' || !col.label.trim()) {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'column label is required');
+          }
+          if (!COLUMN_TYPES.has(col.type)) {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid column type: ${col.type}`);
+          }
+          if (typeof col.description !== 'string' || !col.description.trim()) {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'column description is required');
+          }
+          const writePolicy = col.write_policy || 'row';
+          if (!['row', 'owner'].includes(writePolicy)) {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid write_policy: ${writePolicy}`);
+          }
+          const reqDone = Boolean(col.required_for_done);
+          if (reqDone && writePolicy === 'owner') {
+            throw new LedgerError(
+              ERROR_CODES.INVALID_COLUMN_POLICY,
+              'required_for_done cannot be combined with write_policy "owner"'
+            );
+          }
+          const normalizedOptions = validateColumnOptions(col.type, col.options ?? null);
+          pos += 1000;
+          seq += 1;
+          preparedCols.push({
+            column_id: generateUlid('lc_'),
+            key: col.key,
+            label: col.label,
+            type: col.type,
+            description: col.description,
+            options: normalizedOptions,
+            write_policy: writePolicy,
+            required_for_done: reqDone,
+            position: pos,
+            seq,
+          });
+        }
+
+        const requestId = generateUlid('lr_');
+        const reqHash = hashRequest('bootstrap_columns', columns);
+        this.db
+          .prepare(
+            `INSERT INTO ledger_request
+               (request_id, ledger_id, actor_type, actor_id, idempotency_key, attempt, request_hash, response, created_at)
+             VALUES (?, ?, 'system', 'bootstrap', 'bootstrap-columns', 1, ?, ?, ?)`
+          )
+          .run(requestId, ledgerId, reqHash, JSON.stringify({ columns: preparedCols }), createdAt);
+
+        const insCol = this.db.prepare(
+          `INSERT INTO ledger_column
+             (column_id, ledger_id, key, label, type, description, options, write_policy,
+              required_for_done, position, created_by_type, created_by_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', 'bootstrap', ?)`
+        );
+        const insEv = this.db.prepare(
+          `INSERT INTO ledger_event
+             (event_id, ledger_id, seq, type, item_id, column_id, request_id, payload, note, actor_type, actor_id, attempt, created_at)
+           VALUES (?, ?, ?, 'column.added', NULL, ?, ?, ?, NULL, 'system', 'bootstrap', 1, ?)`
+        );
+
+        for (const c of preparedCols) {
+          insCol.run(
+            c.column_id,
+            ledgerId,
+            c.key,
+            c.label,
+            c.type,
+            c.description,
+            c.options ? JSON.stringify(c.options) : null,
+            c.write_policy,
+            c.required_for_done ? 1 : 0,
+            c.position,
+            createdAt
+          );
+          insEv.run(
+            generateUlid('le_'),
+            ledgerId,
+            c.seq,
+            c.column_id,
+            requestId,
+            JSON.stringify({
+              key: c.key,
+              label: c.label,
+              type: c.type,
+              description: c.description,
+              options: c.options,
+              write_policy: c.write_policy,
+              required_for_done: c.required_for_done,
+              position: c.position,
+            }),
+            createdAt
+          );
+        }
+
+        this.db
+          .prepare('UPDATE ledger SET last_seq = ? WHERE ledger_id = ?')
+          .run(seq, ledgerId);
+      }
+
       return this.db.prepare('SELECT * FROM ledger WHERE ledger_id = ?').get(ledgerId);
     });
   }

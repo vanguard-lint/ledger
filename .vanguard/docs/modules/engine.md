@@ -38,7 +38,7 @@ All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit mac
 | Command | Role |
 | --- | --- |
 | `ledger init` | Create or open the SQLite database and apply schema DDL |
-| `ledger create` | Create a new open ledger (`--room-mode orchestrator|team`, `--max-seats`, `--max-ttl`) |
+| `ledger create` | Create a new open ledger (`--room-mode`, `--max-seats`, `--max-ttl`, `--columns-json`) |
 | `ledger grant` | Set a node's permission row in `ledger_grant` |
 | `ledger join` | Claim a room seat (`leader` or `worker` with TTL) and print one-time `seat_secret` |
 | `ledger renew` | Extend an active worker seat's TTL lease |
