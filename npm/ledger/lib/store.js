@@ -1078,14 +1078,53 @@ class LedgerStore {
     });
   }
 
-  closeLedger(ledgerId) {
+  closeLedger(ledgerId, { seat_secret = undefined } = {}) {
+    if (seat_secret !== undefined) {
+      this._sweepExpiredSeats(ledgerId);
+    }
     return this._withWriteTx(() => {
       const ledger = this._getLedgerOrThrow(ledgerId);
       if (ledger.status === 'closed') return ledger;
-      const closedAt = nowIso();
+
+      const nowStr = this._nowIso();
+      if (seat_secret !== undefined) {
+        const actor = this._resolveActorWithSeatInTx(ledgerId, undefined, seat_secret, nowStr);
+        const seat = this.db
+          .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+          .get(ledgerId, actor.id);
+
+        if (ledger.room_mode === 'orchestrator') {
+          if (!seat || seat.role !== 'leader') {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              'only the active leader seat may close an orchestrator ledger'
+            );
+          }
+        } else {
+          const activeItems = this.db
+            .prepare('SELECT code, status FROM ledger_item WHERE ledger_id = ? AND archived_at IS NULL ORDER BY position ASC')
+            .all(ledgerId);
+          if (activeItems.length === 0) {
+            throw new LedgerError(
+              ERROR_CODES.LEDGER_NOT_READY_TO_CLOSE,
+              'cannot close team ledger with zero active items',
+              { unfinished: [] }
+            );
+          }
+          const unfinished = activeItems.filter((it) => it.status !== 'done').map((it) => it.code);
+          if (unfinished.length > 0) {
+            throw new LedgerError(
+              ERROR_CODES.LEDGER_NOT_READY_TO_CLOSE,
+              `cannot close team ledger while items are unfinished: ${unfinished.join(', ')}`,
+              { unfinished }
+            );
+          }
+        }
+      }
+
       this.db
         .prepare(`UPDATE ledger SET status = 'closed', closed_at = ? WHERE ledger_id = ?`)
-        .run(closedAt, ledgerId);
+        .run(nowStr, ledgerId);
       return this.db.prepare('SELECT * FROM ledger WHERE ledger_id = ?').get(ledgerId);
     });
   }

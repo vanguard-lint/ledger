@@ -81,7 +81,7 @@ function printHelp() {
       '  update-column  --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <obj>',
       '  add-items      --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <array>',
       '  update-item    --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --item <id> --json <obj>',
-      '  close          --db <path> --ledger <id>',
+      '  close          --db <path> --ledger <id> [--secret <token>]',
       '  replay         --db <path> --ledger <id>',
       '  export         --db <path> --ledger <id> --format markdown|csv [--out <path>] [--include-archived] [--include-deprecated] [--status <s>] [--assignee <node>]',
       '',
@@ -312,7 +312,9 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'close': {
-        const ledger = store.closeLedger(flags.ledger);
+        const ledger = store.closeLedger(flags.ledger, {
+          seat_secret: getSecretFlag(flags),
+        });
         process.stdout.write(`${JSON.stringify(ledger)}\n`);
         return 0;
       }

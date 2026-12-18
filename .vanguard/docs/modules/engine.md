@@ -53,7 +53,7 @@ All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit mac
 | `ledger update-item` | Execute `ledger_update_item` |
 | `ledger add-column` | Execute `ledger_add_column` |
 | `ledger update-column` | Execute `ledger_update_column` |
-| `ledger close` | Close an open ledger |
+| `ledger close` | Close an open ledger (leader, host, or team peer when all active items are `done`) |
 | `ledger replay` | Replay `ledger_event` and verify equality against `ledger_item` |
 | `ledger export` | Export ledger state to `markdown` or `csv` (stdout or `--out <path>`) |
 

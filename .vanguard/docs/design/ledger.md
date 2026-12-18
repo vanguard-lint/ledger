@@ -448,7 +448,10 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 
 - A ledger opens with `status = 'open'` when a workflow run starts. `createLedger` may pre-seed `columns` (recorded under `system:bootstrap`) so quality gates such as `dod_evidence` (`required_for_done = 1`) are active before any agent joins.
 - Pausing for human input (`NEEDS_CONTEXT`), failing, or interrupting a run keeps the ledger `open` so retries and resumes continue writing.
-- Closing a ledger (`status = 'closed'`, `closed_at` set) occurs only when a run completes or is explicitly cancelled.
+- Closing a ledger (`status = 'closed'`, `closed_at` set) occurs only when a run completes or is explicitly cancelled. When invoked with a `seat_secret`:
+  - In `orchestrator` rooms, only the active `leader` seat may close (`permission_denied` for workers).
+  - In `team` rooms, any active peer seat may close once at least one active item exists and every active item has `status = 'done'` (else `ledger_not_ready_to_close` with `details.unfinished`).
+  - Host calls without `seat_secret` close unconditionally.
 - On a `closed` ledger, new write requests fail with `ledger_closed`, idempotent retries of previously recorded `(actor, idempotency_key, attempt)` return their stored `response`, and `ledger_read` remains available.
 
 ## 11. Error Codes
@@ -481,6 +484,7 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 | `item_blocked_by_dependency` | Item cannot be claimed or started while a `blocked_by` item is not `done` |
 | `inbox_full` | Target recipient has exceeded 262,144 unacknowledged bytes in `ledger_message` |
 | `unknown_recipient` | Target `to_node_id` is neither `*` nor a known node in `ledger_seat` or `ledger_grant` |
+| `ledger_not_ready_to_close` | Team peer attempted to close a ledger with zero active items or unfinished active items |
 
 ## 12. Verification Suite
 

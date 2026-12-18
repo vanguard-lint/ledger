@@ -29,6 +29,7 @@ const ERROR_CODES = Object.freeze({
   ITEM_BLOCKED_BY_DEPENDENCY: 'item_blocked_by_dependency',
   INBOX_FULL: 'inbox_full',
   UNKNOWN_RECIPIENT: 'unknown_recipient',
+  LEDGER_NOT_READY_TO_CLOSE: 'ledger_not_ready_to_close',
 });
 
 class LedgerError extends Error {

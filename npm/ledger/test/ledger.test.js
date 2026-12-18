@@ -1611,3 +1611,65 @@ test('28. createLedger pre-seeds required_for_done columns in team mode before a
     store.close();
   }
 });
+
+test('29. closeLedger enforces leader-only in orchestrator mode and all-done gate for team peers', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    // Orchestrator mode: worker cannot close; leader can
+    const orch = store.createLedger({ workflow_id: 'wf_c1', run_id: 'r1', room_mode: 'orchestrator' });
+    const lead = store.joinSeat({ ledger_id: orch.ledger_id, node_id: 'lead' });
+    const w1 = store.joinSeat({ ledger_id: orch.ledger_id, node_id: 'w1', ttl_sec: 120 });
+
+    assert.throws(
+      () => store.closeLedger(orch.ledger_id, { seat_secret: w1.seat_secret }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+    const closedOrch = store.closeLedger(orch.ledger_id, { seat_secret: lead.seat_secret });
+    assert.equal(closedOrch.status, 'closed');
+
+    // Team mode: peer cannot close while unfinished; can close once all active items are done
+    const team = store.createLedger({ workflow_id: 'wf_c2', run_id: 'r2', room_mode: 'team' });
+    const p1 = store.joinSeat({ ledger_id: team.ledger_id, node_id: 'peer-a', ttl_sec: 120 });
+
+    assert.throws(
+      () => store.closeLedger(team.ledger_id, { seat_secret: p1.seat_secret }),
+      (err) => err.code === ERROR_CODES.LEDGER_NOT_READY_TO_CLOSE
+    );
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: team.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 't-add',
+      items: [{ title: 'Ship feature', assignee_node_id: 'peer-a' }],
+    });
+
+    assert.throws(
+      () => store.closeLedger(team.ledger_id, { seat_secret: p1.seat_secret }),
+      (err) =>
+        err.code === ERROR_CODES.LEDGER_NOT_READY_TO_CLOSE &&
+        err.details.unfinished.includes('ITEM-001')
+    );
+
+    store.ledgerUpdateItem({
+      ledger_id: team.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 't-doing',
+      item_id: items[0].item_id,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: team.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 't-done',
+      item_id: items[0].item_id,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+
+    const closedTeam = store.closeLedger(team.ledger_id, { seat_secret: p1.seat_secret });
+    assert.equal(closedTeam.status, 'closed');
+  } finally {
+    store.close();
+  }
+});
