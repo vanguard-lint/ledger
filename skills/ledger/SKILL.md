@@ -88,8 +88,9 @@ ledger msg ack --ledger <id> --secret <lsec_...> --ids <lm_1,lm_2>
 # 6. watch — wake on new messages, items done, or ledger closed
 ledger watch --ledger <id> --secret <lsec_...> --since-seq 0 --until-items-done '*' --once --timeout 300
 
-# 7. skill — print, install, or sync agent skill from GitHub
+# 7. skill — print, check, install, or sync agent skill from GitHub
 ledger skill [--principles]
+ledger skill check [--global]
 ledger skill install [--global] [--agents auto|all|agents|claude|gemini]
 ledger skill update [--global]
 ```

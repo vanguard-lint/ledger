@@ -45,7 +45,7 @@ The CLI exposes **7 canonical command groups** (`ledger <group> --help` prints g
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit/deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acknowledgements |
 | `ledger watch` | *(top-level)* | Block until unread messages arrive, `--until-items-done <codes|*>` is met, the ledger closes, or `--timeout` expires |
-| `ledger skill` | `show`, `install`, `update` | Print bundled `SKILL.md` / principles offline, install to `.agents/skills/` (and `.claude/skills/`), or sync from the GitHub `.well-known/agent-skills/index.json` with SHA-256 verification and `migratedTo` support |
+| `ledger skill` | `show`, `check`, `install`, `update` | Print bundled `SKILL.md`/principles offline, check freshness via `ETag`/24h TTL (`stderr` notice on `--help`/`skill`, opt-out via `LEDGER_NO_UPDATE_CHECK=1` or `CI=true`), install to `.agents/skills/`, or sync from GitHub `.well-known/agent-skills/index.json` (RFC v0.2.0, SHA-256 + `migratedTo`) |
 
 Global flags: `--help` / `-h` prints the 6-group summary; `--version` / `-v` prints the package version and exits `0`. Legacy flat commands (`init`, `create`, `read`, `close-vote`, `close`, `replay`, `export`, `join`, `renew`, `release`, `seats`, `grant`, `add-items`, `update-item`, `add-column`, `update-column`, `send`, `inbox`, `ack`) remain supported as hidden backward-compatible aliases.
 

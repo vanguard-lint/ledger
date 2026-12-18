@@ -117,7 +117,7 @@ Six core work groups plus `skill` (`ledger <group> --help` for flags; `--version
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit or deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acks |
 | `ledger watch` | *(top-level)* | Wake on new messages, `--until-items-done <codes|*>`, or ledger close |
-| `ledger skill` | `show`, `install`, `update` | Print bundled `SKILL.md`/principles offline, install to `.agents/skills/`, or sync from GitHub |
+| `ledger skill` | `show`, `check`, `install`, `update` | Print bundled `SKILL.md`/principles offline, check `ETag`/24h TTL freshness, install to `.agents/skills/`, or sync from GitHub |
 
 Legacy flat commands remain supported as hidden backward-compatible aliases.
 

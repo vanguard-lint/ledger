@@ -5,7 +5,13 @@ const path = require('node:path');
 const { version: PKG_VERSION } = require('../package.json');
 const { LedgerStore } = require('./store');
 const { ERROR_CODES, LedgerError } = require('./validation');
-const { printSkill, installSkill, updateSkill } = require('./skill');
+const {
+  printSkill,
+  checkSkillUpdate,
+  maybePrintSkillUpdateNotice,
+  installSkill,
+  updateSkill,
+} = require('./skill');
 
 const GROUP_MAP = Object.freeze({
   room: Object.freeze({
@@ -101,6 +107,7 @@ const GROUP_HELP = Object.freeze({
     '',
     'Subcommands:',
     '  skill [show] [--principles]                                              Print SKILL.md (or adversarial-evolution.md)',
+    '  skill check   [--global] [--index <url>]                                 Check local/bundled vs remote GitHub digest (ETag/24h TTL)',
     '  skill install [--global] [--agents auto|all|agents|claude|gemini] [--source bundled|remote] [--index <url>]',
     '  skill update  [--global] [--agents auto|all|agents|claude|gemini] [--index <url>]',
     '',
@@ -153,14 +160,14 @@ function parseArgs(argv) {
       if (flags.help) return { cmd: 'help', group: 'skill', flags };
       return { cmd: 'skill-show', group: 'skill', flags };
     }
-    if (sub === 'show' || sub === 'install' || sub === 'update') {
+    if (sub === 'show' || sub === 'check' || sub === 'install' || sub === 'update') {
       const flags = parseFlags(args.slice(2));
       if (flags.help) return { cmd: 'help', group: 'skill', flags };
       return { cmd: `skill-${sub}`, group: 'skill', flags };
     }
     throw new LedgerError(
       ERROR_CODES.INVALID_INPUT,
-      `unknown subcommand "${sub}" for "ledger skill" (expected: show, install, update)`
+      `unknown subcommand "${sub}" for "ledger skill" (expected: show, check, install, update)`
     );
   }
   if (Object.prototype.hasOwnProperty.call(GROUP_MAP, first)) {
@@ -314,6 +321,7 @@ async function runCli(argv = process.argv) {
   const { cmd, group, flags } = parsed;
   if (cmd === 'help') {
     printHelp(group);
+    if (!group) await maybePrintSkillUpdateNotice();
     return 0;
   }
   if (cmd === 'version') {
@@ -321,11 +329,26 @@ async function runCli(argv = process.argv) {
     return 0;
   }
 
-  if (cmd === 'skill-show' || cmd === 'skill-install' || cmd === 'skill-update') {
+  if (
+    cmd === 'skill-show' ||
+    cmd === 'skill-check' ||
+    cmd === 'skill-install' ||
+    cmd === 'skill-update'
+  ) {
     try {
       if (cmd === 'skill-show') {
         const res = printSkill({ principles: Boolean(flags.principles) });
         process.stdout.write(res.content);
+        await maybePrintSkillUpdateNotice();
+        return 0;
+      }
+      if (cmd === 'skill-check') {
+        const res = await checkSkillUpdate({
+          globalScope: Boolean(flags.global),
+          indexUrl: flags.index,
+          force: true,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
         return 0;
       }
       if (cmd === 'skill-install') {

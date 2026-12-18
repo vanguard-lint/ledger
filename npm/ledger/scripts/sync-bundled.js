@@ -31,12 +31,13 @@ fs.writeFileSync(path.join(BUNDLED_DIR, 'SKILL.md'), skillText, 'utf8');
 fs.writeFileSync(path.join(BUNDLED_DIR, 'references', 'adversarial-evolution.md'), principlesText, 'utf8');
 
 const index = {
-  schema: 'agent-skills-discovery/0.2.0',
+  $schema: 'https://schemas.agentskills.io/discovery/0.2.0/schema.json',
   repository: 'https://github.com/vanguard-lint/ledger',
   migratedTo: null,
   skills: [
     {
       name: 'ledger',
+      type: 'skill-md',
       description:
         'Event-sourced SQLite work ledger for coordinating multi-agent workflows (orchestrator, team, council).',
       url: `${RAW_BASE}/skills/ledger/SKILL.md`,

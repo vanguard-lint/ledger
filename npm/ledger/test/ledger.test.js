@@ -2387,3 +2387,87 @@ test('38. skill update verifies SHA-256 fail-closed and follows migratedTo point
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('39. skill check uses ETag 304, 24h TTL throttling, CI/env opt-out, and detects bundled/remote drift', async () => {
+  const { installSkill, checkSkillUpdate, CHECK_TTL_MS, sha256Hex } = require('../lib/skill');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-skill-chk-'));
+  try {
+    // Verify repo index.json conforms to RFC v0.2.0 ($schema + type: skill-md)
+    const repoIndex = JSON.parse(
+      fs.readFileSync(path.join(__dirname, '..', '..', '..', '.well-known', 'agent-skills', 'index.json'), 'utf8')
+    );
+    assert.equal(repoIndex.$schema, 'https://schemas.agentskills.io/discovery/0.2.0/schema.json');
+    assert.equal(repoIndex.skills[0].type, 'skill-md');
+
+    await installSkill({ cwd: tmpDir, agents: 'agents', source: 'bundled' });
+
+    let fetchCount = 0;
+    let lastIfNoneMatch = null;
+    const remoteSkill = '---\nname: ledger\n---\n# Newer on GitHub\n';
+    const remoteIndexUrl = 'https://raw.example/index.json';
+
+    const mockFetch = async (url, opts = {}) => {
+      fetchCount += 1;
+      lastIfNoneMatch = opts.headers ? opts.headers['If-None-Match'] || null : null;
+      if (lastIfNoneMatch === '"etag-v1"') {
+        return { ok: false, status: 304, headers: { get: () => '"etag-v1"' }, text: async () => '' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'etag' ? '"etag-v1"' : null) },
+        text: async () =>
+          JSON.stringify({
+            $schema: 'https://schemas.agentskills.io/discovery/0.2.0/schema.json',
+            skills: [{ name: 'ledger', type: 'skill-md', url: 'https://raw.example/SKILL.md', digest: `sha256:${sha256Hex(remoteSkill)}` }],
+          }),
+      };
+    };
+
+    // 1. Within 24h TTL (just installed) -> passive check skips network
+    const cached = await checkSkillUpdate({ cwd: tmpDir, indexUrl: remoteIndexUrl, force: false, fetchImpl: mockFetch, env: {} });
+    assert.equal(cached.status, 'cached_fresh');
+    assert.equal(fetchCount, 0);
+
+    // 2. Opt-out via LEDGER_NO_UPDATE_CHECK=1 even after 24h -> skips network
+    const futureMs = Date.now() + CHECK_TTL_MS + 5000;
+    const optedOut = await checkSkillUpdate({
+      cwd: tmpDir,
+      indexUrl: remoteIndexUrl,
+      force: false,
+      nowMs: futureMs,
+      fetchImpl: mockFetch,
+      env: { LEDGER_NO_UPDATE_CHECK: '1' },
+    });
+    assert.equal(optedOut.status, 'skipped');
+    assert.equal(fetchCount, 0);
+
+    // 3. Past 24h TTL -> fetches remote, detects outdated_remote, caches ETag
+    const stale = await checkSkillUpdate({
+      cwd: tmpDir,
+      indexUrl: remoteIndexUrl,
+      force: false,
+      nowMs: futureMs,
+      fetchImpl: mockFetch,
+      env: {},
+    });
+    assert.equal(stale.status, 'outdated_remote');
+    assert.ok(stale.notice && stale.notice.includes('ledger skill update'));
+    assert.equal(fetchCount, 1);
+
+    // 4. Next check after another 24h sends If-None-Match: "etag-v1" and handles 304 Not Modified
+    const notMod = await checkSkillUpdate({
+      cwd: tmpDir,
+      indexUrl: remoteIndexUrl,
+      force: false,
+      nowMs: futureMs + CHECK_TTL_MS + 5000,
+      fetchImpl: mockFetch,
+      env: {},
+    });
+    assert.equal(lastIfNoneMatch, '"etag-v1"');
+    assert.equal(notMod.not_modified, true);
+    assert.equal(fetchCount, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
