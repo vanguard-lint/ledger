@@ -29,7 +29,7 @@ Use it when multiple agents coordinate on shared tasks and need retry-safe write
 - **Typed extension without DDL** — core columns stay fixed while agents declare up to 20 typed custom columns in `ledger_column` and store values in `ext`.
 - **Retry-safe writes** — every write request is keyed by `(ledger_id, actor, idempotency_key, attempt)` with its response computed before insert.
 - **Optimistic concurrency** — field mutations require `expected_version` and reject stale writes with `version_conflict`; note-only updates append freely.
-- **Node-level grants & room seats** — supports both Orchestrator rooms (1 infinite-TTL leader seat + N TTL worker seats) and Agent Teams rooms (N equal peer seats) with hashed `seat_secret` capabilities and atomic self-claim.
+- **Three room topologies** — `orchestrator` (1 leader + N TTL workers), `team` (N equal peers), and `council` (separation of powers: `planner`, `auditor`, `steward`, `worker` with `close_quorum` approval/veto).
 - **Five operations** — agents interact solely through `ledger_read`, `ledger_add_items`, `ledger_update_item`, `ledger_add_column`, and `ledger_update_column`.
 
 ## Install
@@ -85,17 +85,28 @@ ledger export --ledger <id> --format csv --out ledger.csv
 
 `replay` exits `0` only when replaying `ledger_event` matches `ledger_item` field for field.
 
+### Separation of powers (`council` mode)
+
+Use `--room-mode council` when no single agent should both plan and self-approve. It defaults to `planner`, `auditor`, `steward`, and `worker` with `close_quorum: ["planner","auditor"]`, or accepts custom capability-based roles via `--roles` (see [skills/ledger/SKILL.md](skills/ledger/SKILL.md)):
+
+```sh
+ledger create --workflow wf_release --run r1 --room-mode council \
+  --roles '{"architect":{"max":1,"ttl":"infinite","caps":["add_item","add_column","broadcast","close_vote"]},"security":{"max":1,"ttl":"infinite","caps":["owner_column","reopen","note_any","broadcast","close_vote"]},"coder":{"max":4,"ttl":"bounded","caps":["self_claim","update_assigned"]}}' \
+  --close-quorum '["architect","security"]'
+```
+
 ## Command reference
 
 | Command | Role |
 | --- | --- |
 | `ledger init` | Create the SQLite database and apply schema triggers |
-| `ledger create` | Open a new ledger (`--room-mode orchestrator|team`, `--max-seats`, `--max-ttl`) |
+| `ledger create` | Open a new ledger (`--room-mode orchestrator|team|council`, `--roles`, `--close-quorum`, `--columns-json`) |
 | `ledger grant` | Seed per-node permissions in `ledger_grant` |
-| `ledger join` | Claim a room seat (`leader` or `worker` with TTL) and get `seat_secret` |
+| `ledger join` | Claim a seat (`leader`, `planner`, `auditor`, `steward`, `worker`) and get `seat_secret` |
 | `ledger renew` | Extend an active worker seat's TTL lease |
-| `ledger release` | Release own seat, release a worker as leader, or force-release as host |
+| `ledger release` | Release own seat, release a worker as leader/steward, or force-release as host |
 | `ledger seats` | List active room seats (secrets are never shown) |
+| `ledger close-vote` | Cast an append-only `approve` or `veto` vote for `council` close quorum |
 | `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) |
 | `ledger inbox` | Pull unread messages after `--since-seq` |
 | `ledger ack` | Mark message IDs as acknowledged for the calling node |

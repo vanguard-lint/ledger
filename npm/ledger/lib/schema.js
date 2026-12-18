@@ -7,10 +7,12 @@ CREATE TABLE IF NOT EXISTS ledger (
   run_id       TEXT NOT NULL,
   name         TEXT NOT NULL DEFAULT 'main',
   room_mode    TEXT NOT NULL DEFAULT 'orchestrator'
-                 CHECK (room_mode IN ('orchestrator','team')),
+                 CHECK (room_mode IN ('orchestrator','team','council')),
   max_seats    INTEGER CHECK (max_seats IS NULL OR max_seats >= 1),
   max_ttl_sec  INTEGER NOT NULL DEFAULT 1800
                  CHECK (max_ttl_sec BETWEEN 10 AND 86400),
+  role_limits  TEXT CHECK (role_limits IS NULL OR (json_valid(role_limits) AND json_type(role_limits) = 'object')),
+  close_quorum TEXT CHECK (close_quorum IS NULL OR (json_valid(close_quorum) AND json_type(close_quorum) = 'array')),
   status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
   last_seq     INTEGER NOT NULL DEFAULT 0,
   last_item_no INTEGER NOT NULL DEFAULT 0,
@@ -25,7 +27,9 @@ CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id);
 CREATE TABLE IF NOT EXISTS ledger_seat (
   seat_id     TEXT PRIMARY KEY NOT NULL,
   ledger_id   TEXT NOT NULL REFERENCES ledger(ledger_id),
-  role        TEXT NOT NULL CHECK (role IN ('leader','worker')),
+  role        TEXT NOT NULL
+                CHECK (role GLOB '[a-z]*' AND role NOT GLOB '*[^a-z0-9_-]*'
+                       AND length(role) BETWEEN 2 AND 32),
   node_id     TEXT NOT NULL,
   secret_hash TEXT NOT NULL,
   ttl_sec     INTEGER,
@@ -218,6 +222,26 @@ WHEN EXISTS (SELECT 1 FROM ledger_message
              WHERE message_id = NEW.message_id
                 OR (ledger_id = NEW.ledger_id AND seq = NEW.seq))
 BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS ledger_close_vote (
+  vote_id    TEXT PRIMARY KEY NOT NULL,
+  ledger_id  TEXT NOT NULL REFERENCES ledger(ledger_id),
+  seat_id    TEXT NOT NULL REFERENCES ledger_seat(seat_id),
+  node_id    TEXT NOT NULL,
+  role       TEXT NOT NULL
+               CHECK (role GLOB '[a-z]*' AND role NOT GLOB '*[^a-z0-9_-]*'
+                      AND length(role) BETWEEN 2 AND 32),
+  vote       TEXT NOT NULL CHECK (vote IN ('approve','veto')),
+  reason     TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_close_vote_ledger
+  ON ledger_close_vote (ledger_id, created_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_update BEFORE UPDATE ON ledger_close_vote
+BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_delete BEFORE DELETE ON ledger_close_vote
+BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
 `;
 
 module.exports = { SCHEMA_SQL };

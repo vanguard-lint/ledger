@@ -35,6 +35,121 @@ const ALLOWED_SET_FIELDS = new Set([
 const MESSAGE_KINDS = new Set(['info', 'question', 'conflict', 'decision']);
 const MAX_MESSAGE_BYTES = 32768;
 const MAX_INBOX_UNREAD_BYTES = 262144;
+const ROLE_NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const COUNCIL_CAPS = new Set([
+  'add_item',
+  'add_column',
+  'owner_column',
+  'update_assigned',
+  'update_all',
+  'self_claim',
+  'note_any',
+  'reopen',
+  'unassign',
+  'release_worker',
+  'broadcast',
+  'close_vote',
+]);
+const DEFAULT_COUNCIL_ROLES = Object.freeze({
+  planner: Object.freeze({ max: 1, ttl: 'infinite', caps: ['add_item', 'add_column', 'broadcast', 'close_vote'] }),
+  auditor: Object.freeze({ max: 1, ttl: 'infinite', caps: ['owner_column', 'reopen', 'note_any', 'broadcast', 'close_vote'] }),
+  steward: Object.freeze({ max: 1, ttl: 'infinite', caps: ['unassign', 'release_worker', 'note_any', 'broadcast', 'close_vote'] }),
+  worker: Object.freeze({ max: null, ttl: 'bounded', caps: ['self_claim', 'update_assigned'] }),
+});
+const DEFAULT_COUNCIL_CLOSE_QUORUM = Object.freeze(['planner', 'auditor']);
+
+function normalizeCouncilRolePolicy(roleLimitsInput, maxSeats) {
+  // Detect whether caller passed custom role definitions (object values) or count overrides on default preset
+  if (roleLimitsInput === null || roleLimitsInput === undefined) {
+    const out = {};
+    for (const [name, def] of Object.entries(DEFAULT_COUNCIL_ROLES)) {
+      out[name] = { max: def.max, ttl: def.ttl, caps: [...def.caps] };
+    }
+    if (maxSeats !== null) out.worker.max = maxSeats;
+    return { policy: out, isCustom: false };
+  }
+  if (typeof roleLimitsInput !== 'object' || Array.isArray(roleLimitsInput)) {
+    throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'role_limits must be a JSON object');
+  }
+  const entries = Object.entries(roleLimitsInput);
+  if (entries.length === 0) {
+    throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'role_limits must define at least one role');
+  }
+  const isShorthandCounts = entries.every(([, v]) => v === null || typeof v === 'number');
+  if (isShorthandCounts) {
+    const out = {};
+    for (const [name, def] of Object.entries(DEFAULT_COUNCIL_ROLES)) {
+      out[name] = { max: def.max, ttl: def.ttl, caps: [...def.caps] };
+    }
+    for (const [r, lim] of entries) {
+      if (!Object.prototype.hasOwnProperty.call(DEFAULT_COUNCIL_ROLES, r)) {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_INPUT,
+          `shorthand role_limits only supports default preset roles (${Object.keys(DEFAULT_COUNCIL_ROLES).join(', ')}); pass {max, ttl, caps} for custom role "${r}"`
+        );
+      }
+      if (lim !== null && (!Number.isInteger(lim) || lim < 0)) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, `role_limits.${r} must be null or a non-negative integer`);
+      }
+      out[r].max = lim;
+    }
+    if (maxSeats !== null && roleLimitsInput.worker === undefined) {
+      out.worker.max = maxSeats;
+    }
+    return { policy: out, isCustom: false };
+  }
+
+  const out = {};
+  for (const [name, rawDef] of entries) {
+    if (!ROLE_NAME_RE.test(name) || name === 'auto' || name === 'leader') {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `invalid custom council role name "${name}": must match ^[a-z][a-z0-9_-]{1,31}$ and cannot be "auto" or "leader"`
+      );
+    }
+    if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `role "${name}" definition must be an object {max, ttl, caps}`);
+    }
+    const max = rawDef.max === undefined ? null : rawDef.max;
+    if (max !== null && (!Number.isInteger(max) || max < 0)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `role "${name}".max must be null or a non-negative integer`);
+    }
+    const ttl = rawDef.ttl === undefined ? 'bounded' : rawDef.ttl;
+    if (ttl !== 'infinite' && ttl !== 'bounded') {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `role "${name}".ttl must be "infinite" or "bounded"`);
+    }
+    if (!Array.isArray(rawDef.caps)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `role "${name}".caps must be an array`);
+    }
+    const caps = [];
+    for (const c of rawDef.caps) {
+      if (typeof c !== 'string' || !COUNCIL_CAPS.has(c)) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, `unknown capability "${c}" on role "${name}"`);
+      }
+      if (!caps.includes(c)) caps.push(c);
+    }
+    out[name] = { max, ttl, caps };
+  }
+  return { policy: out, isCustom: true };
+}
+
+function getCouncilRoleDef(ledger, roleName) {
+  if (!ledger || ledger.room_mode !== 'council' || !roleName) return null;
+  const policy = ledger.role_limits ? JSON.parse(ledger.role_limits) : DEFAULT_COUNCIL_ROLES;
+  const def = policy[roleName];
+  if (!def) return null;
+  if (typeof def === 'number' || def === null) {
+    const base = DEFAULT_COUNCIL_ROLES[roleName];
+    return base ? { max: def, ttl: base.ttl, caps: [...base.caps] } : null;
+  }
+  return def;
+}
+
+function seatHasCouncilCap(ledger, seat, cap) {
+  if (!ledger || ledger.room_mode !== 'council' || !seat) return false;
+  const def = getCouncilRoleDef(ledger, seat.role);
+  return Boolean(def && Array.isArray(def.caps) && def.caps.includes(cap));
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -115,6 +230,12 @@ class LedgerStore {
     }
     if (!cols.includes('last_msg_seq')) {
       this.db.exec('ALTER TABLE ledger ADD COLUMN last_msg_seq INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.includes('role_limits')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN role_limits TEXT');
+    }
+    if (!cols.includes('close_quorum')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN close_quorum TEXT');
     }
     const itemCols = this.db.prepare('PRAGMA table_info(ledger_item)').all().map((c) => c.name);
     if (!itemCols.includes('blocked_by')) {
@@ -414,6 +535,8 @@ class LedgerStore {
     room_mode = 'orchestrator',
     max_seats = null,
     max_ttl_sec = 1800,
+    role_limits = null,
+    close_quorum = null,
     grants = [],
     columns = [],
   }) {
@@ -423,7 +546,7 @@ class LedgerStore {
     if (typeof run_id !== 'string' || !run_id.trim()) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'run_id is required');
     }
-    if (!['orchestrator', 'team'].includes(room_mode)) {
+    if (!['orchestrator', 'team', 'council'].includes(room_mode)) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid room_mode: ${room_mode}`);
     }
     if (max_seats !== null && (!Number.isInteger(max_seats) || max_seats < 1)) {
@@ -432,6 +555,35 @@ class LedgerStore {
     if (!Number.isInteger(max_ttl_sec) || max_ttl_sec < 10 || max_ttl_sec > 86400) {
       throw new LedgerError(ERROR_CODES.INVALID_TTL, 'max_ttl_sec must be an integer between 10 and 86400');
     }
+
+    let normalizedRoleLimits = null;
+    let normalizedCloseQuorum = null;
+    if (room_mode === 'council') {
+      const { policy, isCustom } = normalizeCouncilRolePolicy(role_limits, max_seats);
+      normalizedRoleLimits = policy;
+
+      const defaultQuorum = isCustom
+        ? Object.entries(policy)
+            .filter(([, def]) => def.caps.includes('close_vote'))
+            .map(([name]) => name)
+        : [...DEFAULT_COUNCIL_CLOSE_QUORUM];
+
+      const quorumInput = close_quorum !== null ? close_quorum : defaultQuorum;
+      if (!Array.isArray(quorumInput) || quorumInput.length === 0) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'close_quorum must be a non-empty array of roles with close_vote');
+      }
+      for (const r of quorumInput) {
+        const def = policy[r];
+        if (!def || !def.caps.includes('close_vote')) {
+          throw new LedgerError(
+            ERROR_CODES.INVALID_INPUT,
+            `close_quorum role "${r}" must exist in role_limits and include capability "close_vote"`
+          );
+        }
+      }
+      normalizedCloseQuorum = [...new Set(quorumInput)];
+    }
+
     if (!Array.isArray(columns)) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'columns must be an array');
     }
@@ -444,10 +596,22 @@ class LedgerStore {
       this.db
         .prepare(
           `INSERT INTO ledger
-             (ledger_id, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, status, last_seq, last_item_no, project_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)`
+             (ledger_id, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, role_limits, close_quorum, status, last_seq, last_item_no, project_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)`
         )
-        .run(ledgerId, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, project_id, createdAt);
+        .run(
+          ledgerId,
+          workflow_id,
+          run_id,
+          name,
+          room_mode,
+          max_seats,
+          max_ttl_sec,
+          normalizedRoleLimits ? JSON.stringify(normalizedRoleLimits) : null,
+          normalizedCloseQuorum ? JSON.stringify(normalizedCloseQuorum) : null,
+          project_id,
+          createdAt
+        );
 
       for (const g of grants) {
         this._upsertGrantInTx(ledgerId, g);
@@ -575,7 +739,7 @@ class LedgerStore {
     if (typeof node_id !== 'string' || !node_id.trim()) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'node_id is required');
     }
-    if (!['auto', 'leader', 'worker'].includes(prefer_role)) {
+    if (typeof prefer_role !== 'string' || (prefer_role !== 'auto' && !ROLE_NAME_RE.test(prefer_role))) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid prefer_role: ${prefer_role}`);
     }
 
@@ -599,15 +763,59 @@ class LedgerStore {
       }
 
       let assignedRole;
-      if (ledger.room_mode === 'team') {
+      let isInfiniteTtl = false;
+      let councilRoleDef = null;
+
+      if (ledger.room_mode === 'council') {
         if (prefer_role === 'leader') {
           throw new LedgerError(
             ERROR_CODES.SEAT_ROLE_UNAVAILABLE,
-            'leader seat is not available in a team room'
+            'leader seat is not available in a council room'
+          );
+        }
+        const policy = ledger.role_limits ? JSON.parse(ledger.role_limits) : DEFAULT_COUNCIL_ROLES;
+        if (prefer_role === 'auto') {
+          assignedRole = policy.worker
+            ? 'worker'
+            : Object.keys(policy).find((r) => getCouncilRoleDef(ledger, r)?.ttl === 'bounded') || Object.keys(policy)[0];
+        } else {
+          assignedRole = prefer_role;
+        }
+        councilRoleDef = getCouncilRoleDef(ledger, assignedRole);
+        if (!councilRoleDef || councilRoleDef.max === 0) {
+          throw new LedgerError(
+            ERROR_CODES.SEAT_ROLE_UNAVAILABLE,
+            `role "${assignedRole}" is not available in this council room`,
+            { available_roles: Object.keys(policy) }
+          );
+        }
+        if (councilRoleDef.max !== null) {
+          const { cnt } = this.db
+            .prepare('SELECT COUNT(*) AS cnt FROM ledger_seat WHERE ledger_id = ? AND role = ? AND released_at IS NULL')
+            .get(ledger_id, assignedRole);
+          if (cnt >= councilRoleDef.max) {
+            throw new LedgerError(
+              ERROR_CODES.ROOM_FULL,
+              `council role "${assignedRole}" has reached its seat limit (${councilRoleDef.max})`
+            );
+          }
+        }
+        isInfiniteTtl = councilRoleDef.ttl === 'infinite';
+      } else if (ledger.room_mode === 'team') {
+        if (prefer_role !== 'auto' && prefer_role !== 'worker') {
+          throw new LedgerError(
+            ERROR_CODES.SEAT_ROLE_UNAVAILABLE,
+            `role "${prefer_role}" is not available in a team room`
           );
         }
         assignedRole = 'worker';
       } else {
+        if (!['auto', 'leader', 'worker'].includes(prefer_role)) {
+          throw new LedgerError(
+            ERROR_CODES.SEAT_ROLE_UNAVAILABLE,
+            `role "${prefer_role}" requires room_mode "council"`
+          );
+        }
         const activeLeader = this.db
           .prepare("SELECT seat_id FROM ledger_seat WHERE ledger_id = ? AND role = 'leader' AND released_at IS NULL")
           .get(ledger_id);
@@ -621,18 +829,19 @@ class LedgerStore {
         } else {
           assignedRole = activeLeader ? 'worker' : 'leader';
         }
+        isInfiniteTtl = assignedRole === 'leader';
       }
 
       let effectiveTtl = null;
       let expiresAt = null;
-      if (assignedRole === 'worker') {
+      if (!isInfiniteTtl) {
         if (!Number.isInteger(ttl_sec) || ttl_sec < 10 || ttl_sec > ledger.max_ttl_sec) {
           throw new LedgerError(
             ERROR_CODES.INVALID_TTL,
             `worker ttl_sec must be an integer between 10 and ${ledger.max_ttl_sec}`
           );
         }
-        if (ledger.max_seats !== null) {
+        if (ledger.room_mode !== 'council' && ledger.max_seats !== null) {
           const { cnt } = this.db
             .prepare("SELECT COUNT(*) AS cnt FROM ledger_seat WHERE ledger_id = ? AND role = 'worker' AND released_at IS NULL")
             .get(ledger_id);
@@ -659,7 +868,20 @@ class LedgerStore {
         )
         .run(seatId, ledger_id, assignedRole, node_id, secretHash, effectiveTtl, nowStr, expiresAt);
 
-      if (assignedRole === 'leader') {
+      if (ledger.room_mode === 'council' && councilRoleDef) {
+        const caps = new Set(councilRoleDef.caps);
+        const updateScope = caps.has('update_all')
+          ? 'all'
+          : caps.has('update_assigned') || caps.has('self_claim')
+            ? 'assigned'
+            : 'none';
+        this._upsertGrantInTx(ledger_id, {
+          node_id,
+          can_add_item: caps.has('add_item'),
+          update_scope: updateScope,
+          can_add_column: caps.has('add_column') || caps.has('owner_column'),
+        });
+      } else if (assignedRole === 'leader') {
         this._upsertGrantInTx(ledger_id, {
           node_id,
           can_add_item: true,
@@ -707,8 +929,11 @@ class LedgerStore {
       if (seat.released_at !== null) {
         throw new LedgerError(ERROR_CODES.SEAT_EXPIRED, `seat "${seat.seat_id}" is no longer active`);
       }
-      if (seat.role === 'leader') {
-        return { seat: sanitizeSeatRow(seat) };
+      if (seat.expires_at === null) {
+        return {
+          seat: sanitizeSeatRow(seat),
+          unread_messages: this._countUnreadMessagesInTx(ledger_id, seat.node_id),
+        };
       }
       const nextTtl = ttl_sec !== undefined ? ttl_sec : seat.ttl_sec;
       if (!Number.isInteger(nextTtl) || nextTtl < 10 || nextTtl > ledger.max_ttl_sec) {
@@ -776,10 +1001,13 @@ class LedgerStore {
           targetSeat = callerSeat;
           releasedBy = `self:${callerSeat.node_id}`;
         } else {
-          if (callerSeat.role !== 'leader') {
+          const ledger = this._getLedgerOrThrow(ledger_id);
+          const canReleaseWorker =
+            callerSeat.role === 'leader' || seatHasCouncilCap(ledger, callerSeat, 'release_worker');
+          if (!canReleaseWorker) {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
-              'only the active leader seat can release another node seat'
+              'only an active leader or a seat with release_worker capability can release another node seat'
             );
           }
           targetSeat = this.db
@@ -788,7 +1016,13 @@ class LedgerStore {
           if (!targetSeat) {
             throw new LedgerError(ERROR_CODES.INVALID_INPUT, `no active seat for node "${target_node_id}"`);
           }
-          releasedBy = `leader:${callerSeat.node_id}`;
+          if (callerSeat.role !== 'leader' && targetSeat.expires_at === null) {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              `cannot release infinite-TTL governance seat "${targetSeat.role}"`
+            );
+          }
+          releasedBy = `${callerSeat.role}:${callerSeat.node_id}`;
         }
       }
 
@@ -852,13 +1086,25 @@ class LedgerStore {
       const nowStr = this._nowIso();
       const effectiveActor = this._resolveActorWithSeatInTx(ledger_id, actor, seat_secret, nowStr);
 
-      if (to_node_id === '*' && effectiveActor.type === 'node' && ledger.room_mode === 'orchestrator') {
-        const grant = this._getGrant(ledger_id, effectiveActor.id);
-        if (!grant || !grant.can_add_item) {
-          throw new LedgerError(
-            ERROR_CODES.PERMISSION_DENIED,
-            'only the leader (or a node with can_add_item) may broadcast in orchestrator mode'
-          );
+      if (to_node_id === '*' && effectiveActor.type === 'node') {
+        if (ledger.room_mode === 'orchestrator') {
+          const grant = this._getGrant(ledger_id, effectiveActor.id);
+          if (!grant || !grant.can_add_item) {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              'only the leader (or a node with can_add_item) may broadcast in orchestrator mode'
+            );
+          }
+        } else if (ledger.room_mode === 'council') {
+          const callerSeat = this.db
+            .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+            .get(ledger_id, effectiveActor.id);
+          if (!seatHasCouncilCap(ledger, callerSeat, 'broadcast')) {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              'broadcast requires the "broadcast" capability in council mode'
+            );
+          }
         }
       }
 
@@ -1078,6 +1324,113 @@ class LedgerStore {
     });
   }
 
+  _evaluateCouncilQuorumInTx(ledger) {
+    const ledgerId = ledger.ledger_id;
+    const requiredRoles = ledger.close_quorum
+      ? JSON.parse(ledger.close_quorum)
+      : [...DEFAULT_COUNCIL_CLOSE_QUORUM];
+
+    const activeItems = this.db
+      .prepare('SELECT code, status FROM ledger_item WHERE ledger_id = ? AND archived_at IS NULL ORDER BY position ASC')
+      .all(ledgerId);
+    const unfinished = activeItems.filter((it) => it.status !== 'done').map((it) => it.code);
+
+    const activeSeats = this.db
+      .prepare('SELECT seat_id, node_id, role FROM ledger_seat WHERE ledger_id = ? AND released_at IS NULL')
+      .all(ledgerId);
+    const activeSeatIds = new Set(activeSeats.map((s) => s.seat_id));
+
+    const allVotes = this.db
+      .prepare('SELECT * FROM ledger_close_vote WHERE ledger_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(ledgerId);
+    const latestBySeat = new Map();
+    for (const v of allVotes) {
+      if (activeSeatIds.has(v.seat_id)) {
+        latestBySeat.set(v.seat_id, v);
+      }
+    }
+
+    const activeVetoes = [];
+    const approvedRoles = new Set();
+    for (const v of latestBySeat.values()) {
+      if (v.vote === 'veto') {
+        activeVetoes.push({ node_id: v.node_id, role: v.role, reason: v.reason });
+      } else if (v.vote === 'approve') {
+        approvedRoles.add(v.role);
+      }
+    }
+
+    const missingRoles = requiredRoles.filter((r) => !approvedRoles.has(r));
+    const satisfied =
+      activeItems.length > 0 &&
+      unfinished.length === 0 &&
+      activeVetoes.length === 0 &&
+      missingRoles.length === 0;
+
+    return {
+      satisfied,
+      required_roles: requiredRoles,
+      approved_roles: [...approvedRoles].sort(),
+      missing_roles: missingRoles,
+      active_vetoes: activeVetoes,
+      active_item_count: activeItems.length,
+      unfinished_items: unfinished,
+    };
+  }
+
+  closeVote({ ledger_id, seat_secret, vote, reason = '' }) {
+    if (!['approve', 'veto'].includes(vote)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `vote must be "approve" or "veto", got "${vote}"`);
+    }
+    if (typeof reason !== 'string') {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'reason must be a string');
+    }
+    if (vote === 'veto' && reason.trim().length === 0) {
+      throw new LedgerError(ERROR_CODES.NOTE_REQUIRED, 'veto vote requires a non-empty reason');
+    }
+
+    this._sweepExpiredSeats(ledger_id);
+    return this._withWriteTx(() => {
+      const ledger = this._getLedgerOrThrow(ledger_id);
+      if (ledger.status === 'closed') {
+        throw new LedgerError(ERROR_CODES.LEDGER_CLOSED, `ledger "${ledger_id}" is closed`);
+      }
+      if (ledger.room_mode !== 'council') {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_INPUT,
+          'closeVote is only supported on ledgers with room_mode "council"'
+        );
+      }
+
+      const nowStr = this._nowIso();
+      const actor = this._resolveActorWithSeatInTx(ledger_id, undefined, seat_secret, nowStr);
+      const seat = this.db
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+        .get(ledger_id, actor.id);
+
+      if (!seatHasCouncilCap(ledger, seat, 'close_vote')) {
+        throw new LedgerError(
+          ERROR_CODES.PERMISSION_DENIED,
+          'casting close votes requires the "close_vote" capability'
+        );
+      }
+
+      const voteId = generateUlid('lv_');
+      this.db
+        .prepare(
+          `INSERT INTO ledger_close_vote (vote_id, ledger_id, seat_id, node_id, role, vote, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(voteId, ledger_id, seat.seat_id, seat.node_id, seat.role, vote, reason, nowStr);
+
+      const saved = this.db
+        .prepare('SELECT * FROM ledger_close_vote WHERE vote_id = ?')
+        .get(voteId);
+      const quorum = this._evaluateCouncilQuorumInTx(ledger);
+      return { vote: saved, quorum };
+    });
+  }
+
   closeLedger(ledgerId, { seat_secret = undefined } = {}) {
     if (seat_secret !== undefined) {
       this._sweepExpiredSeats(ledgerId);
@@ -1098,6 +1451,37 @@ class LedgerStore {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
               'only the active leader seat may close an orchestrator ledger'
+            );
+          }
+        } else if (ledger.room_mode === 'council') {
+          if (!seatHasCouncilCap(ledger, seat, 'close_vote')) {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              'closing a council ledger requires the "close_vote" capability'
+            );
+          }
+          const quorum = this._evaluateCouncilQuorumInTx(ledger);
+          if (quorum.active_item_count === 0 || quorum.unfinished_items.length > 0) {
+            throw new LedgerError(
+              ERROR_CODES.LEDGER_NOT_READY_TO_CLOSE,
+              quorum.active_item_count === 0
+                ? 'cannot close council ledger with zero active items'
+                : `cannot close council ledger while items are unfinished: ${quorum.unfinished_items.join(', ')}`,
+              { unfinished: quorum.unfinished_items }
+            );
+          }
+          if (quorum.active_vetoes.length > 0) {
+            throw new LedgerError(
+              ERROR_CODES.CLOSE_VETOED,
+              `council close is vetoed by: ${quorum.active_vetoes.map((v) => `${v.role}:${v.node_id}`).join(', ')}`,
+              { vetoes: quorum.active_vetoes }
+            );
+          }
+          if (quorum.missing_roles.length > 0) {
+            throw new LedgerError(
+              ERROR_CODES.CLOSE_QUORUM_NOT_MET,
+              `council close quorum not met; missing approvals from: ${quorum.missing_roles.join(', ')}`,
+              { missing_roles: quorum.missing_roles, approved_roles: quorum.approved_roles }
             );
           }
         } else {
@@ -1215,6 +1599,19 @@ class LedgerStore {
           const grant = this._getGrant(ledger_id, caller.id);
           if (!grant || !grant.can_add_column) {
             throw new LedgerError(ERROR_CODES.PERMISSION_DENIED, `node "${caller.id}" lacks can_add_column`);
+          }
+          if (ledger.room_mode === 'council') {
+            const seat = this.db
+              .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+              .get(ledger_id, caller.id);
+            const hasFullCol = seatHasCouncilCap(ledger, seat, 'add_column');
+            const hasOwnerCol = seatHasCouncilCap(ledger, seat, 'owner_column');
+            if (!hasFullCol && hasOwnerCol && write_policy !== 'owner') {
+              throw new LedgerError(
+                ERROR_CODES.PERMISSION_DENIED,
+                `role "${seat.role}" has owner_column only and cannot declare write_policy "${write_policy}"`
+              );
+            }
           }
         }
 
@@ -1815,6 +2212,12 @@ class LedgerStore {
         }
 
         const grant = actor.type === 'node' ? this._getGrant(ledger_id, actor.id) : null;
+        const activeSeat =
+          actor.type === 'node'
+            ? this.db
+                .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+                .get(ledger_id, actor.id)
+            : null;
 
         // Unarchive path
         if (archive === false) {
@@ -2005,7 +2408,8 @@ class LedgerStore {
 
         // Note-only path (no set, no archive): exempt from expected_version, never touches refs
         if (!hasSet) {
-          if (!canUpdateRow() && !(actor.type === 'node' && grant && grant.can_add_item)) {
+          const hasNoteAny = seatHasCouncilCap(ledger, activeSeat, 'note_any');
+          if (!canUpdateRow() && !(actor.type === 'node' && grant && grant.can_add_item) && !hasNoteAny) {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
               `actor "${actor.id}" lacks permission to add note on item "${item_id}"`
@@ -2106,15 +2510,22 @@ class LedgerStore {
         for (const field of STRUCTURAL_FIELDS) {
           if (Object.prototype.hasOwnProperty.call(set, field)) {
             const val = set[field];
+            const canSelfClaim =
+              ledger.room_mode !== 'council' || seatHasCouncilCap(ledger, activeSeat, 'self_claim');
             const isAtomicSelfClaim =
               field === 'assignee_node_id' &&
               actor.type === 'node' &&
               item.assignee_node_id === null &&
               val === actor.id &&
+              canSelfClaim &&
               grant &&
               (grant.update_scope === 'assigned' || grant.update_scope === 'all');
+            const isUnassignCap =
+              field === 'assignee_node_id' &&
+              seatHasCouncilCap(ledger, activeSeat, 'unassign') &&
+              val === null;
 
-            if (actor.type === 'node' && !isAtomicSelfClaim && (!grant || !grant.can_add_item)) {
+            if (actor.type === 'node' && !isAtomicSelfClaim && !isUnassignCap && (!grant || !grant.can_add_item)) {
               throw new LedgerError(
                 ERROR_CODES.PERMISSION_DENIED,
                 `updating "${field}" requires can_add_item`
@@ -2203,9 +2614,19 @@ class LedgerStore {
           eventPayload.refs = mergedRefs;
         }
 
-        // status (requires row update permission, valid transition, required note, required_for_done)
+        // status (requires row update permission, reopen cap, or unassign reset-to-todo)
         if (Object.prototype.hasOwnProperty.call(set, 'status')) {
-          if (!canUpdateRow(nextState.assignee_node_id)) {
+          const isCapReopen =
+            seatHasCouncilCap(ledger, activeSeat, 'reopen') &&
+            (item.status === 'done' || item.status === 'concern') &&
+            set.status === 'doing';
+          const isCapUnassignReset =
+            seatHasCouncilCap(ledger, activeSeat, 'unassign') &&
+            set.status === 'todo' &&
+            Object.prototype.hasOwnProperty.call(set, 'assignee_node_id') &&
+            set.assignee_node_id === null;
+
+          if (!canUpdateRow(nextState.assignee_node_id) && !isCapReopen && !isCapUnassignReset) {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
               `actor "${actor.id}" lacks row update permission for status`

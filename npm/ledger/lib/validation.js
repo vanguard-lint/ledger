@@ -30,6 +30,8 @@ const ERROR_CODES = Object.freeze({
   INBOX_FULL: 'inbox_full',
   UNKNOWN_RECIPIENT: 'unknown_recipient',
   LEDGER_NOT_READY_TO_CLOSE: 'ledger_not_ready_to_close',
+  CLOSE_QUORUM_NOT_MET: 'close_quorum_not_met',
+  CLOSE_VETOED: 'close_vetoed',
 });
 
 class LedgerError extends Error {

@@ -9,12 +9,30 @@ description: Event-sourced SQLite work ledger for coordinating multi-agent workf
 
 Ledger replaces ad-hoc markdown task lists with a 6-table event-sourced SQLite store. Agents interact through five operations (`ledger_read`, `ledger_add_items`, `ledger_update_item`, `ledger_add_column`, `ledger_update_column`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
 
-## Roles
+## Roles and Room Modes
 
-- **Coordinator / Planner node** (`can_add_item = 1`, `can_add_column = 1`, `update_scope = 'all'`): declares custom columns, seeds work items, assigns nodes, and archives obsolete items.
-- **Worker node** (`update_scope = 'assigned'`): claims and transitions assigned items (`todo -> doing -> done | concern | blocked`), fills `ext` fields, attaches `refs`, and appends notes.
-- **Reviewer node** (`can_add_column = 1`, `write_policy = 'owner'`): declares owner-only review columns and records review verdicts across any item without modifying worker-owned fields.
-- **Read-only observer** (`update_scope = 'none'`): inspects current state and event history via `ledger_read`.
+Choose one of three room modes when calling `ledger create --room-mode <mode>`:
+
+- **`orchestrator`**: 1 `leader` seat (infinite TTL, full grants) + N `worker` seats (bounded TTL, `update_scope = 'assigned'`, atomic self-claim).
+- **`team`**: N equal `worker` (peer) seats (bounded TTL, `can_add_item = 1`, `can_add_column = 1`, broadcast `*`). Any peer can close once all active items are `done`.
+- **`council` (Separation of Powers)**: No single god-seat. Defaults to 4 preset roles (`planner`, `auditor`, `steward`, `worker`) with `close_quorum: ["planner","auditor"]`, or accepts fully custom capability-based roles via `--roles <json>` and `--close-quorum <json>`.
+
+### Customizing `council` Roles
+
+Pass either count overrides on the default preset (`{"planner":1,"auditor":2,"steward":0,"worker":4}`) or custom role definitions using the 12 atomic capabilities (`add_item`, `add_column`, `owner_column`, `update_assigned`, `update_all`, `self_claim`, `note_any`, `reopen`, `unassign`, `release_worker`, `broadcast`, `close_vote`):
+
+```sh
+ledger create --workflow wf_sec --run r1 --room-mode council \
+  --roles '{
+    "architect": {"max": 1, "ttl": "infinite", "caps": ["add_item", "add_column", "broadcast", "close_vote"]},
+    "security":  {"max": 1, "ttl": "infinite", "caps": ["owner_column", "reopen", "note_any", "broadcast", "close_vote"]},
+    "coder":     {"max": 4, "ttl": "bounded",  "caps": ["self_claim", "update_assigned"]}
+  }' \
+  --close-quorum '["architect", "security"]' \
+  --columns-json '[{"key":"dod_evidence","label":"DoD","type":"text","description":"Verification command and output","required_for_done":true}]'
+```
+
+When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evidence` (`required_for_done: true`) via `--columns-json` so quality gates exist before any worker joins.
 
 ## Workflow
 
@@ -36,9 +54,11 @@ Ledger replaces ad-hoc markdown task lists with a 6-table event-sourced SQLite s
 
 ```sh
 ledger init --db .ledger/ledger.db
-ledger create --db .ledger/ledger.db --workflow <wf> --run <run> --room-mode orchestrator
-ledger join --db .ledger/ledger.db --ledger <id> --node <node> --ttl 300
+ledger create --db .ledger/ledger.db --workflow <wf> --run <run> --room-mode council \
+  --columns-json '[{"key":"dod_evidence","label":"DoD","type":"text","description":"Verification output","required_for_done":true}]'
+ledger join --db .ledger/ledger.db --ledger <id> --node <node> --role planner|auditor|steward|worker --ttl 300
 ledger seats --db .ledger/ledger.db --ledger <id>
+ledger close-vote --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --vote approve|veto --reason "..."
 ledger send --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --to <node|*> --kind conflict --body "..."
 ledger inbox --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --since-seq 0
 ledger ack --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --ids <lm_1,lm_2>

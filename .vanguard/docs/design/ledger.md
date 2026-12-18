@@ -25,7 +25,7 @@ Ledger is an event-sourced SQLite work ledger for multi-agent workflows. Each wo
 - **Request**: A single write invocation recorded in `ledger_request` (`request_id`, prefix `lr_`) for idempotency and retry safety.
 - **Event**: An immutable state transition recorded in `ledger_event` (`event_id`, prefix `le_`). `ledger_event` is the source of truth; `ledger_item` is its materialized view.
 
-## 2. Nine-Table Data Model
+## 2. Ten-Table Data Model
 
 | Table | Role |
 | --- | --- |
@@ -38,6 +38,7 @@ Ledger is an event-sourced SQLite work ledger for multi-agent workflows. Each wo
 | `ledger_event` | Append-only event log (source of truth) |
 | `ledger_message` | Append-only room mailbox for peer and broadcast messages |
 | `ledger_message_ack` | Per-node acknowledgment receipts for mailbox messages |
+| `ledger_close_vote` | Append-only `approve`/`veto` votes for `council` close quorum |
 
 ## 3. Connection PRAGMAs and Transaction Protocol
 
@@ -82,10 +83,12 @@ CREATE TABLE IF NOT EXISTS ledger (
   run_id       TEXT NOT NULL,
   name         TEXT NOT NULL DEFAULT 'main',
   room_mode    TEXT NOT NULL DEFAULT 'orchestrator'
-                 CHECK (room_mode IN ('orchestrator','team')),
+                 CHECK (room_mode IN ('orchestrator','team','council')),
   max_seats    INTEGER CHECK (max_seats IS NULL OR max_seats >= 1),
   max_ttl_sec  INTEGER NOT NULL DEFAULT 1800
                  CHECK (max_ttl_sec BETWEEN 10 AND 86400),
+  role_limits  TEXT CHECK (role_limits IS NULL OR (json_valid(role_limits) AND json_type(role_limits) = 'object')),
+  close_quorum TEXT CHECK (close_quorum IS NULL OR (json_valid(close_quorum) AND json_type(close_quorum) = 'array')),
   status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
   last_seq     INTEGER NOT NULL DEFAULT 0,
   last_item_no INTEGER NOT NULL DEFAULT 0,
@@ -100,7 +103,9 @@ CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id);
 CREATE TABLE IF NOT EXISTS ledger_seat (
   seat_id     TEXT PRIMARY KEY NOT NULL,
   ledger_id   TEXT NOT NULL REFERENCES ledger(ledger_id),
-  role        TEXT NOT NULL CHECK (role IN ('leader','worker')),
+  role        TEXT NOT NULL
+                CHECK (role GLOB '[a-z]*' AND role NOT GLOB '*[^a-z0-9_-]*'
+                       AND length(role) BETWEEN 2 AND 32),
   node_id     TEXT NOT NULL,
   secret_hash TEXT NOT NULL,
   ttl_sec     INTEGER,
@@ -293,6 +298,26 @@ WHEN EXISTS (SELECT 1 FROM ledger_message
              WHERE message_id = NEW.message_id
                 OR (ledger_id = NEW.ledger_id AND seq = NEW.seq))
 BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS ledger_close_vote (
+  vote_id    TEXT PRIMARY KEY NOT NULL,
+  ledger_id  TEXT NOT NULL REFERENCES ledger(ledger_id),
+  seat_id    TEXT NOT NULL REFERENCES ledger_seat(seat_id),
+  node_id    TEXT NOT NULL,
+  role       TEXT NOT NULL
+               CHECK (role GLOB '[a-z]*' AND role NOT GLOB '*[^a-z0-9_-]*'
+                      AND length(role) BETWEEN 2 AND 32),
+  vote       TEXT NOT NULL CHECK (vote IN ('approve','veto')),
+  reason     TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_close_vote_ledger
+  ON ledger_close_vote (ledger_id, created_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_update BEFORE UPDATE ON ledger_close_vote
+BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_delete BEFORE DELETE ON ledger_close_vote
+BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
 ```
 
 Foreign keys omit `ON DELETE CASCADE` on `ledger_event`, `ledger_request`, and `ledger_item`. Deleting a ledger that still holds records fails closed.
@@ -384,6 +409,28 @@ A ledger optionally operates in seat-managed mode supporting two room topologies
 
 - **`orchestrator` room** (default): Allows 1 active `leader` seat (infinite TTL, full grants, and authority to release any `worker` seat) plus up to `max_seats` active `worker` seats (bounded TTL, `update_scope = 'assigned'`, atomic self-claim). When an agent calls `joinSeat` with `prefer_role = 'auto'`, the first caller claims the `leader` seat; subsequent callers claim `worker` seats.
 - **`team` room**: Allows 0 `leader` seats and up to `max_seats` equal `worker` (peer) seats (`can_add_item = 1`, `update_scope = 'assigned'`, `can_add_column = 1`, atomic self-claim, bounded TTL). Requesting `prefer_role = 'leader'` fails with `seat_role_unavailable`.
+- **`council` room (Separation of Powers / Custom Capability Roles)**: Eliminates single-leader omnipotence by defining roles in `ledger.role_limits`. Each role maps to `{ max: integer | null, ttl: "infinite" | "bounded", caps: [...] }`. Passing integer counts only (e.g. `{"planner":1,"auditor":2,"steward":0,"worker":4}`) adjusts `max` on the default 4-role preset:
+  - `planner`: `max: 1`, `ttl: "infinite"`, `caps: ["add_item","add_column","broadcast","close_vote"]`.
+  - `auditor`: `max: 1`, `ttl: "infinite"`, `caps: ["owner_column","reopen","note_any","broadcast","close_vote"]`.
+  - `steward`: `max: 1`, `ttl: "infinite"`, `caps: ["unassign","release_worker","note_any","broadcast","close_vote"]`.
+  - `worker`: `max: null`, `ttl: "bounded"`, `caps: ["self_claim","update_assigned"]`.
+
+Supported `council` capabilities (`caps`):
+
+| Capability | Permitted action |
+| --- | --- |
+| `add_item` | Add items, edit structural fields, and archive/unarchive |
+| `add_column` | Declare and update custom columns of any `write_policy` |
+| `owner_column` | Declare and update `write_policy = 'owner'` columns only |
+| `update_assigned` | Update `status`, `row` `ext`, `refs`, and `note` on own assigned items |
+| `update_all` | Update `status`, `row` `ext`, `refs`, and `note` on any item |
+| `self_claim` | Atomically claim unassigned, unblocked items |
+| `note_any` | Append note-only comments on any non-archived item |
+| `reopen` | Transition `done` or `concern` back to `doing` with required note |
+| `unassign` | Clear `assignee_node_id` (optionally resetting `status` to `todo`) |
+| `release_worker` | Release active bounded-TTL seats |
+| `broadcast` | Post messages with `to_node_id = '*'` |
+| `close_vote` | Cast `approve`/`veto` votes and invoke `closeLedger` when quorum is met |
 
 Seat rules:
 
@@ -451,6 +498,7 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 - Closing a ledger (`status = 'closed'`, `closed_at` set) occurs only when a run completes or is explicitly cancelled. When invoked with a `seat_secret`:
   - In `orchestrator` rooms, only the active `leader` seat may close (`permission_denied` for workers).
   - In `team` rooms, any active peer seat may close once at least one active item exists and every active item has `status = 'done'` (else `ledger_not_ready_to_close` with `details.unfinished`).
+  - In `council` rooms, any active seat holding `close_vote` may close once: (1) at least one active item exists and all active items have `status = 'done'`, (2) zero active `veto` votes exist in `ledger_close_vote` (else `close_vetoed`), and (3) every role in `ledger.close_quorum` (default `["planner","auditor"]`, or all roles with `close_vote` when custom roles are supplied) has at least one active seat whose latest vote is `approve` (else `close_quorum_not_met`).
   - Host calls without `seat_secret` close unconditionally.
 - On a `closed` ledger, new write requests fail with `ledger_closed`, idempotent retries of previously recorded `(actor, idempotency_key, attempt)` return their stored `response`, and `ledger_read` remains available.
 
@@ -485,6 +533,8 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 | `inbox_full` | Target recipient has exceeded 262,144 unacknowledged bytes in `ledger_message` |
 | `unknown_recipient` | Target `to_node_id` is neither `*` nor a known node in `ledger_seat` or `ledger_grant` |
 | `ledger_not_ready_to_close` | Team peer attempted to close a ledger with zero active items or unfinished active items |
+| `close_quorum_not_met` | Required roles in `ledger.close_quorum` have not all cast an active `approve` vote |
+| `close_vetoed` | One or more seats hold an active `veto` vote blocking `council` close |
 
 ## 12. Verification Suite
 

@@ -38,12 +38,13 @@ All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit mac
 | Command | Role |
 | --- | --- |
 | `ledger init` | Create or open the SQLite database and apply schema DDL |
-| `ledger create` | Create a new open ledger (`--room-mode`, `--max-seats`, `--max-ttl`, `--columns-json`) |
+| `ledger create` | Create a new open ledger (`--room-mode orchestrator|team|council`, `--roles`, `--close-quorum`, `--columns-json`) |
 | `ledger grant` | Set a node's permission row in `ledger_grant` |
-| `ledger join` | Claim a room seat (`leader` or `worker` with TTL) and print one-time `seat_secret` |
+| `ledger join` | Claim a room seat (`leader`, `planner`, `auditor`, `steward`, or `worker`) and print `seat_secret` |
 | `ledger renew` | Extend an active worker seat's TTL lease |
-| `ledger release` | Release own seat, release a worker seat as leader, or force-release as host |
+| `ledger release` | Release own seat, release a worker seat as leader/steward, or force-release as host |
 | `ledger seats` | List active (or all) seats in a ledger without exposing secrets |
+| `ledger close-vote` | Cast an append-only `approve` or `veto` vote for `council` close quorum |
 | `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) to a node or `*` |
 | `ledger inbox` | Read unread or historical messages for a node after `--since-seq` |
 | `ledger ack` | Mark message IDs as acknowledged for the calling node |

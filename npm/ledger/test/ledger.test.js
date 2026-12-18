@@ -1673,3 +1673,395 @@ test('29. closeLedger enforces leader-only in orchestrator mode and all-done gat
     store.close();
   }
 });
+
+test('30. council room enforces separation of powers across planner, auditor, steward, and worker', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_council',
+      run_id: 'r1',
+      room_mode: 'council',
+      role_limits: { planner: 1, auditor: 1, steward: 1, worker: 2 },
+    });
+
+    // Leader role unavailable in council mode
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'x', prefer_role: 'leader' }),
+      (err) => err.code === ERROR_CODES.SEAT_ROLE_UNAVAILABLE
+    );
+
+    const planner = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'plan-1', prefer_role: 'planner' });
+    const auditor = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'audit-1', prefer_role: 'auditor' });
+    const steward = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'stew-1', prefer_role: 'steward' });
+    const w1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w-1', prefer_role: 'worker', ttl_sec: 120 });
+
+    // Second planner blocked by role_limits.planner = 1
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'plan-2', prefer_role: 'planner' }),
+      (err) => err.code === ERROR_CODES.ROOM_FULL
+    );
+
+    // Auditor cannot add items
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          seat_secret: auditor.seat_secret,
+          idempotency_key: 'aud-add',
+          items: [{ title: 'Illegal' }],
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Steward cannot add items or release auditor
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          seat_secret: steward.seat_secret,
+          idempotency_key: 'stew-add',
+          items: [{ title: 'Illegal' }],
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+    assert.throws(
+      () =>
+        store.releaseSeat({
+          ledger_id: ledger.ledger_id,
+          seat_secret: steward.seat_secret,
+          target_node_id: 'audit-1',
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Auditor declares owner-only verdict column; planner cannot write it
+    store.ledgerAddColumn({
+      ledger_id: ledger.ledger_id,
+      seat_secret: auditor.seat_secret,
+      idempotency_key: 'col-verdict',
+      key: 'spec_verdict',
+      label: 'Spec Verdict',
+      type: 'enum',
+      description: 'SPEC compliance check',
+      options: ['pass', 'fail'],
+      write_policy: 'owner',
+    });
+
+    // Planner adds item
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'p-add',
+      items: [{ title: 'Implement refund' }],
+    });
+    const itemId = items[0].item_id;
+
+    // Planner cannot write auditor's owner column
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: planner.seat_secret,
+          idempotency_key: 'p-tamper-aud',
+          item_id: itemId,
+          expected_version: 1,
+          set: { ext: { spec_verdict: 'pass' } },
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Worker self-claims and completes item
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      idempotency_key: 'w1-claim',
+      item_id: itemId,
+      expected_version: 1,
+      set: { assignee_node_id: 'w-1', status: 'doing' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      idempotency_key: 'w1-done',
+      item_id: itemId,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+
+    // Auditor detects SPEC drift: writes spec_verdict='fail' and reopens done -> doing
+    const reopened = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: auditor.seat_secret,
+      idempotency_key: 'aud-reopen',
+      item_id: itemId,
+      expected_version: 3,
+      set: { status: 'doing', ext: { spec_verdict: 'fail' } },
+      note: 'Signature diverges from SPEC.md',
+    });
+    assert.equal(reopened.item.status, 'doing');
+    assert.equal(reopened.item.ext.spec_verdict, 'fail');
+
+    // Steward releases stalled worker and resets item to unassigned todo
+    const rel = store.releaseSeat({
+      ledger_id: ledger.ledger_id,
+      seat_secret: steward.seat_secret,
+      target_node_id: 'w-1',
+    });
+    assert.equal(rel.seat.released_by, 'steward:stew-1');
+
+    const reset = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: steward.seat_secret,
+      idempotency_key: 'stew-reset',
+      item_id: itemId,
+      expected_version: 4,
+      set: { assignee_node_id: null, status: 'todo' },
+    });
+    assert.equal(reset.item.assignee_node_id, null);
+    assert.equal(reset.item.status, 'todo');
+    assert.equal(store.replayLedger(ledger.ledger_id).ok, true);
+  } finally {
+    store.close();
+  }
+});
+
+test('31. council close_vote enforces quorum, veto blocking, and append-only vote triggers', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_vote',
+      run_id: 'r1',
+      room_mode: 'council',
+      close_quorum: ['planner', 'auditor'],
+    });
+    const planner = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'plan-1', prefer_role: 'planner' });
+    const auditor = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'audit-1', prefer_role: 'auditor' });
+    const steward = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'stew-1', prefer_role: 'steward' });
+    const w1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w-1', prefer_role: 'worker', ttl_sec: 120 });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'v-add',
+      items: [{ title: 'Feature', assignee_node_id: 'w-1' }],
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      idempotency_key: 'v-doing',
+      item_id: items[0].item_id,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      idempotency_key: 'v-done',
+      item_id: items[0].item_id,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+
+    // Worker cannot vote
+    assert.throws(
+      () => store.closeVote({ ledger_id: ledger.ledger_id, seat_secret: w1.seat_secret, vote: 'approve' }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Planner approves alone -> close still fails with close_quorum_not_met
+    store.closeVote({ ledger_id: ledger.ledger_id, seat_secret: planner.seat_secret, vote: 'approve' });
+    assert.throws(
+      () => store.closeLedger(ledger.ledger_id, { seat_secret: planner.seat_secret }),
+      (err) => err.code === ERROR_CODES.CLOSE_QUORUM_NOT_MET && err.details.missing_roles.includes('auditor')
+    );
+
+    // Auditor vetoes -> veto requires reason, and blocks close with close_vetoed
+    assert.throws(
+      () => store.closeVote({ ledger_id: ledger.ledger_id, seat_secret: auditor.seat_secret, vote: 'veto' }),
+      (err) => err.code === ERROR_CODES.NOTE_REQUIRED
+    );
+    const vetoRes = store.closeVote({
+      ledger_id: ledger.ledger_id,
+      seat_secret: auditor.seat_secret,
+      vote: 'veto',
+      reason: 'Missing edge case test',
+    });
+    assert.equal(vetoRes.quorum.satisfied, false);
+
+    assert.throws(
+      () => store.closeLedger(ledger.ledger_id, { seat_secret: steward.seat_secret }),
+      (err) => err.code === ERROR_CODES.CLOSE_VETOED
+    );
+
+    // ledger_close_vote is append-only
+    assert.throws(
+      () =>
+        store.db
+          .prepare("UPDATE ledger_close_vote SET vote = 'approve' WHERE vote_id = ?")
+          .run(vetoRes.vote.vote_id),
+      /ledger_close_vote is append-only/
+    );
+
+    // Auditor approves after fix -> quorum satisfied -> steward closes
+    const approveRes = store.closeVote({
+      ledger_id: ledger.ledger_id,
+      seat_secret: auditor.seat_secret,
+      vote: 'approve',
+      reason: 'Edge case verified',
+    });
+    assert.equal(approveRes.quorum.satisfied, true);
+
+    const closed = store.closeLedger(ledger.ledger_id, { seat_secret: steward.seat_secret });
+    assert.equal(closed.status, 'closed');
+  } finally {
+    store.close();
+  }
+});
+
+test('32. CLI end-to-end council workflow (create, join roles, close-vote, close)', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-council-cli-'));
+  const dbPath = path.join(tmpDir, 'ledger.db');
+  const run = (args, env = {}) =>
+    JSON.parse(
+      execFileSync(process.execPath, [BIN, ...args], {
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+      })
+    );
+
+  try {
+    const created = run([
+      'create', '--db', dbPath, '--workflow', 'wf_c', '--run', 'r1',
+      '--room-mode', 'council',
+      '--columns-json', JSON.stringify([{ key: 'dod_evidence', label: 'DoD', type: 'text', description: 'Evidence', required_for_done: true }]),
+    ]);
+    const planner = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'p1', '--role', 'planner']);
+    const auditor = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'a1', '--role', 'auditor']);
+    const worker = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'w1', '--role', 'worker', '--ttl', '120']);
+
+    const added = run(
+      ['add-items', '--db', dbPath, '--ledger', created.ledger_id, '--key', 'k1', '--json', JSON.stringify([{ title: 'Ship council' }])],
+      { LEDGER_SECRET: planner.seat_secret }
+    );
+    const itemId = added.items[0].item_id;
+
+    run(
+      ['update-item', '--db', dbPath, '--ledger', created.ledger_id, '--key', 'k2', '--item', itemId, '--json', JSON.stringify({ expected_version: 1, set: { assignee_node_id: 'w1', status: 'doing' } })],
+      { LEDGER_SECRET: worker.seat_secret }
+    );
+    run(
+      ['update-item', '--db', dbPath, '--ledger', created.ledger_id, '--key', 'k3', '--item', itemId, '--json', JSON.stringify({ expected_version: 2, set: { status: 'done', ext: { dod_evidence: '32 passed' } } })],
+      { LEDGER_SECRET: worker.seat_secret }
+    );
+
+    run(['close-vote', '--db', dbPath, '--ledger', created.ledger_id, '--vote', 'approve'], { LEDGER_SECRET: planner.seat_secret });
+    const v2 = run(['close-vote', '--db', dbPath, '--ledger', created.ledger_id, '--vote', 'approve'], { LEDGER_SECRET: auditor.seat_secret });
+    assert.equal(v2.quorum.satisfied, true);
+
+    const closed = run(['close', '--db', dbPath, '--ledger', created.ledger_id], { LEDGER_SECRET: auditor.seat_secret });
+    assert.equal(closed.status, 'closed');
+
+    const replay = run(['replay', '--db', dbPath, '--ledger', created.ledger_id]);
+    assert.equal(replay.ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('33. council custom capability roles (architect, security, coder) enforce caps and custom quorum', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_custom_roles',
+      run_id: 'r1',
+      room_mode: 'council',
+      role_limits: {
+        architect: { max: 1, ttl: 'infinite', caps: ['add_item', 'add_column', 'broadcast', 'close_vote'] },
+        security: { max: 1, ttl: 'infinite', caps: ['owner_column', 'reopen', 'note_any', 'broadcast', 'close_vote'] },
+        coder: { max: 3, ttl: 'bounded', caps: ['self_claim', 'update_assigned'] },
+      },
+      close_quorum: ['architect', 'security'],
+    });
+
+    const arch = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'arch-1', prefer_role: 'architect' });
+    const sec = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'sec-1', prefer_role: 'security' });
+    const coder = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'dev-1', prefer_role: 'coder', ttl_sec: 120 });
+
+    assert.equal(arch.seat.role, 'architect');
+    assert.equal(arch.seat.expires_at, null);
+    assert.equal(coder.seat.role, 'coder');
+    assert.ok(coder.seat.expires_at);
+
+    // security has owner_column only -> cannot declare write_policy='row'
+    assert.throws(
+      () =>
+        store.ledgerAddColumn({
+          ledger_id: ledger.ledger_id,
+          seat_secret: sec.seat_secret,
+          idempotency_key: 'sec-row-col',
+          key: 'notes_row',
+          label: 'Notes',
+          type: 'text',
+          description: 'Row col',
+          write_policy: 'row',
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // security can declare write_policy='owner'
+    store.ledgerAddColumn({
+      ledger_id: ledger.ledger_id,
+      seat_secret: sec.seat_secret,
+      idempotency_key: 'sec-owner-col',
+      key: 'sec_signoff',
+      label: 'Security Signoff',
+      type: 'enum',
+      description: 'Security audit verdict',
+      options: ['pass', 'fail'],
+      write_policy: 'owner',
+    });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: arch.seat_secret,
+      idempotency_key: 'arch-add',
+      items: [{ title: 'Auth middleware' }],
+    });
+    const itemId = items[0].item_id;
+
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: coder.seat_secret,
+      idempotency_key: 'dev-claim',
+      item_id: itemId,
+      expected_version: 1,
+      set: { assignee_node_id: 'dev-1', status: 'doing' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: coder.seat_secret,
+      idempotency_key: 'dev-done',
+      item_id: itemId,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+
+    // security stamps owner column and approves; architect approves -> closes
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: sec.seat_secret,
+      idempotency_key: 'sec-pass',
+      item_id: itemId,
+      expected_version: 3,
+      set: { ext: { sec_signoff: 'pass' } },
+    });
+    store.closeVote({ ledger_id: ledger.ledger_id, seat_secret: arch.seat_secret, vote: 'approve' });
+    const v2 = store.closeVote({ ledger_id: ledger.ledger_id, seat_secret: sec.seat_secret, vote: 'approve' });
+    assert.equal(v2.quorum.satisfied, true);
+
+    const closed = store.closeLedger(ledger.ledger_id, { seat_secret: arch.seat_secret });
+    assert.equal(closed.status, 'closed');
+  } finally {
+    store.close();
+  }
+});

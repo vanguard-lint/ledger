@@ -66,12 +66,13 @@ function printHelp() {
       '',
       'Commands:',
       '  init           --db <path>',
-      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team] [--max-seats <n>] [--max-ttl <sec>] [--columns-json <array> | --columns-file <path>]',
+      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path>]',
       '  grant          --db <path> --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
-      '  join           --db <path> --ledger <id> --node <id> [--role auto|leader|worker] [--ttl 300]',
+      '  join           --db <path> --ledger <id> --node <id> [--role auto|leader|planner|auditor|steward|worker] [--ttl 300]',
       '  renew          --db <path> --ledger <id> [--secret <token>] [--ttl <sec>]',
       '  release        --db <path> --ledger <id> [--secret <token>] [--target <node>] [--force-actor <type:id>]',
       '  seats          --db <path> --ledger <id> [--include-released]',
+      '  close-vote     --db <path> --ledger <id> [--secret <token>] --vote approve|veto [--reason <text>]',
       '  send           --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --to <node|*> [--kind info|question|conflict|decision] [--item <id>] [--correlation <id>] --body <text>',
       '  inbox          --db <path> --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--include-acked] [--limit 50]',
       '  ack            --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --ids <id1,id2,...>',
@@ -122,6 +123,8 @@ async function runCli(argv = process.argv) {
           room_mode: flags['room-mode'] || 'orchestrator',
           max_seats: flags['max-seats'] !== undefined ? Number(flags['max-seats']) : null,
           max_ttl_sec: flags['max-ttl'] !== undefined ? Number(flags['max-ttl']) : 1800,
+          role_limits: flags.roles ? JSON.parse(flags.roles) : null,
+          close_quorum: flags['close-quorum'] ? JSON.parse(flags['close-quorum']) : null,
           columns,
         });
         process.stdout.write(`${JSON.stringify(ledger)}\n`);
@@ -171,6 +174,16 @@ async function runCli(argv = process.argv) {
           include_released: Boolean(flags['include-released']),
         });
         process.stdout.write(`${JSON.stringify({ seats })}\n`);
+        return 0;
+      }
+      case 'close-vote': {
+        const res = store.closeVote({
+          ledger_id: flags.ledger,
+          seat_secret: getSecretFlag(flags),
+          vote: flags.vote,
+          reason: flags.reason || '',
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
         return 0;
       }
       case 'send': {
