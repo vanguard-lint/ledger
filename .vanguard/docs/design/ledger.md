@@ -309,7 +309,7 @@ Foreign keys omit `ON DELETE CASCADE` on `ledger_event`, `ledger_request`, and `
 | `concern` | `doing` | Always (reopen) |
 | `blocked` | `todo`, `doing` | Never |
 
-- Transitioning to `done` or `concern` requires every active (`deprecated_at IS NULL`) custom column with `required_for_done = 1` to have a non-null value in `ext`.
+- Transitioning to `done` or `concern` requires every active (`deprecated_at IS NULL`) custom column with `required_for_done = 1` to have a non-empty value in `ext` (rejecting `null`, empty/whitespace-only strings, and empty arrays with `missing_required_column`).
 - Adding a new `required_for_done = 1` column mid-run does not retroactively invalidate items already in `done` or `concern`; it applies to subsequent transitions into `done` or `concern`.
 - Required notes must be non-empty after trimming whitespace and must not exceed 4,000 characters.
 - **Dependency gate (`blocked_by`)**: `blocked_by` holds an array of item `code` strings within the same ledger (structural field, requires `can_add_item = 1` to edit; self-reference rejected with `invalid_input`). Claiming an unassigned item or transitioning an item to `doing`, `done`, or `concern` fails with `item_blocked_by_dependency` while any referenced dependency item is not in status `done`.

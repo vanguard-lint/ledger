@@ -73,6 +73,13 @@ function sanitizeSeatRow(row) {
   return rest;
 }
 
+function isRequiredExtValuePresent(val) {
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'string' && val.trim().length === 0) return false;
+  if (Array.isArray(val) && val.length === 0) return false;
+  return true;
+}
+
 class LedgerStore {
   constructor(dbPath = ':memory:', options = {}) {
     this.dbPath = dbPath;
@@ -1454,7 +1461,7 @@ class LedgerStore {
 
           if (status === 'done' || status === 'concern') {
             for (const col of columnsMap.values()) {
-              if (col.deprecated_at === null && col.required_for_done === 1 && finalExt[col.key] === undefined) {
+              if (col.deprecated_at === null && col.required_for_done === 1 && !isRequiredExtValuePresent(finalExt[col.key])) {
                 throw new LedgerError(
                   ERROR_CODES.MISSING_REQUIRED_COLUMN,
                   `missing required_for_done column "${col.key}"`
@@ -2052,11 +2059,10 @@ class LedgerStore {
           if (set.status === 'done' || set.status === 'concern') {
             for (const col of columnsMap.values()) {
               if (col.deprecated_at === null && col.required_for_done === 1) {
-                const val = nextState.ext[col.key];
-                if (val === undefined || val === null) {
+                if (!isRequiredExtValuePresent(nextState.ext[col.key])) {
                   throw new LedgerError(
                     ERROR_CODES.MISSING_REQUIRED_COLUMN,
-                    `cannot mark item "${set.status}": missing required column "${col.key}"`
+                    `cannot mark item "${set.status}": missing or empty required column "${col.key}"`
                   );
                 }
               }

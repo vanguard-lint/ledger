@@ -1461,3 +1461,88 @@ test('26. expired worker seat persists ttl_expired and rejects updateItem, sendM
     store.close();
   }
 });
+
+test('27. required_for_done rejects empty/whitespace strings and empty multi_enum arrays', () => {
+  const { store, ledger } = setupStore();
+  try {
+    store.ledgerAddColumn({
+      ledger_id: ledger.ledger_id,
+      actor: { type: 'node', id: 'planner' },
+      idempotency_key: 'c-dod',
+      key: 'dod_evidence',
+      label: 'DoD Evidence',
+      type: 'text',
+      description: 'Verification output',
+      required_for_done: true,
+    });
+    store.ledgerAddColumn({
+      ledger_id: ledger.ledger_id,
+      actor: { type: 'node', id: 'planner' },
+      idempotency_key: 'c-checks',
+      key: 'checks',
+      label: 'Checks',
+      type: 'multi_enum',
+      description: 'Passed checks',
+      options: ['unit', 'lint'],
+      required_for_done: true,
+    });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      actor: { type: 'node', id: 'planner' },
+      idempotency_key: 'add-dod',
+      items: [{ title: 'Feature', assignee_node_id: 'worker-1' }],
+    });
+    const itemId = items[0].item_id;
+
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      actor: { type: 'node', id: 'worker-1' },
+      idempotency_key: 'start-dod',
+      item_id: itemId,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+
+    // Whitespace-only dod_evidence rejected
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          actor: { type: 'node', id: 'worker-1' },
+          idempotency_key: 'done-blank',
+          item_id: itemId,
+          expected_version: 2,
+          set: { status: 'done', ext: { dod_evidence: '   ', checks: ['unit'] } },
+        }),
+      (err) => err.code === ERROR_CODES.MISSING_REQUIRED_COLUMN
+    );
+
+    // Empty multi_enum array rejected
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          actor: { type: 'node', id: 'worker-1' },
+          idempotency_key: 'done-empty-arr',
+          item_id: itemId,
+          expected_version: 2,
+          set: { status: 'done', ext: { dod_evidence: '23 passed', checks: [] } },
+        }),
+      (err) => err.code === ERROR_CODES.MISSING_REQUIRED_COLUMN
+    );
+
+    // Non-empty values succeed
+    const ok = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      actor: { type: 'node', id: 'worker-1' },
+      idempotency_key: 'done-valid',
+      item_id: itemId,
+      expected_version: 2,
+      set: { status: 'done', ext: { dod_evidence: '23 passed', checks: ['unit'] } },
+    });
+    assert.equal(ok.item.status, 'done');
+  } finally {
+    store.close();
+  }
+});
