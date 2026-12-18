@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { LedgerStore, ERROR_CODES } = require('../lib');
 
 const BIN = path.resolve(__dirname, '../bin/ledger.js');
@@ -857,5 +857,509 @@ test('16. exportLedger renders escaped Markdown and RFC 4180 CSV with custom col
     );
   } finally {
     store.close();
+  }
+});
+
+test('17. orchestrator room: first caller claims infinite leader seat, subsequent get TTL worker seats, leader/host release works', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_orch',
+      run_id: 'r1',
+      room_mode: 'orchestrator',
+      max_seats: 2,
+      max_ttl_sec: 600,
+    });
+
+    const first = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'agent-a' });
+    assert.equal(first.seat.role, 'leader');
+    assert.equal(first.seat.expires_at, null);
+    assert.ok(first.seat_secret.startsWith('lsec_'));
+
+    // Plaintext secret is never stored in SQLite
+    const rawSeat = store.db
+      .prepare('SELECT secret_hash FROM ledger_seat WHERE seat_id = ?')
+      .get(first.seat.seat_id);
+    assert.notEqual(rawSeat.secret_hash, first.seat_secret);
+    assert.equal(rawSeat.secret_hash.length, 64);
+
+    // Second caller automatically gets worker seat with TTL
+    const second = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'agent-b', ttl_sec: 120 });
+    assert.equal(second.seat.role, 'worker');
+    assert.equal(second.seat.ttl_sec, 120);
+    assert.ok(second.seat.expires_at);
+
+    // Explicit leader request while leader active fails
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'agent-c', prefer_role: 'leader' }),
+      (err) => err.code === ERROR_CODES.SEAT_ALREADY_TAKEN
+    );
+
+    // Worker cannot release another seat
+    assert.throws(
+      () =>
+        store.releaseSeat({
+          ledger_id: ledger.ledger_id,
+          seat_secret: second.seat_secret,
+          target_node_id: 'agent-a',
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Leader releases worker seat
+    const releasedWorker = store.releaseSeat({
+      ledger_id: ledger.ledger_id,
+      seat_secret: first.seat_secret,
+      target_node_id: 'agent-b',
+    });
+    assert.equal(releasedWorker.seat.released_by, 'leader:agent-a');
+
+    // Host override can release leader seat (crash escape hatch)
+    const releasedLeader = store.releaseSeat({
+      ledger_id: ledger.ledger_id,
+      target_node_id: 'agent-a',
+      force_actor: { type: 'user', id: 'admin' },
+    });
+    assert.equal(releasedLeader.seat.released_by, 'user:admin');
+    assert.equal(store.listSeats(ledger.ledger_id).length, 0);
+  } finally {
+    store.close();
+  }
+});
+
+test('18. team room: equal peer seats, rejects leader role, enforces max_seats', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_team',
+      run_id: 'r1',
+      room_mode: 'team',
+      max_seats: 2,
+    });
+
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p1', prefer_role: 'leader' }),
+      (err) => err.code === ERROR_CODES.SEAT_ROLE_UNAVAILABLE
+    );
+
+    const p1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p1', ttl_sec: 180 });
+    const p2 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p2', ttl_sec: 180 });
+    assert.equal(p1.seat.role, 'worker');
+    assert.equal(p2.seat.role, 'worker');
+
+    // Room full on 3rd peer
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p3', ttl_sec: 180 }),
+      (err) => err.code === ERROR_CODES.ROOM_FULL
+    );
+
+    // Both peers can add items in team mode
+    const added = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'peer-add',
+      items: [{ title: 'Team task' }],
+    });
+    assert.equal(added.items[0].created_by_id, 'p1');
+  } finally {
+    store.close();
+  }
+});
+
+test('19. seat-managed ledger enforces seat_secret and blocks actor spoofing', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_sec', run_id: 'r1' });
+    const leader = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'boss' });
+    const worker = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', ttl_sec: 120 });
+
+    // Missing secret fails
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          actor: { type: 'node', id: 'boss' },
+          idempotency_key: 'no-sec',
+          items: [{ title: 'Blocked' }],
+        }),
+      (err) => err.code === ERROR_CODES.INVALID_SEAT_SECRET
+    );
+
+    // Worker spoofing leader actor with worker secret fails
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          actor: { type: 'node', id: 'boss' },
+          seat_secret: worker.seat_secret,
+          idempotency_key: 'spoof',
+          items: [{ title: 'Spoofed' }],
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Leader succeeds with secret alone (actor derived automatically)
+    const ok = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: leader.seat_secret,
+      idempotency_key: 'boss-add',
+      items: [{ title: 'Authorized' }],
+    });
+    assert.equal(ok.items[0].created_by_id, 'boss');
+  } finally {
+    store.close();
+  }
+});
+
+test('20. worker TTL expiration frees seat and invalidates secret; renew extends lease', () => {
+  let fakeNow = Date.parse('2026-12-18T12:00:00.000Z');
+  const store = new LedgerStore(':memory:', { now: () => fakeNow });
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_ttl',
+      run_id: 'r1',
+      room_mode: 'team',
+      max_seats: 1,
+      max_ttl_sec: 300,
+    });
+
+    // Out-of-bounds TTL rejected
+    assert.throws(
+      () => store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', ttl_sec: 9999 }),
+      (err) => err.code === ERROR_CODES.INVALID_TTL
+    );
+
+    const w1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', ttl_sec: 60 });
+
+    // Advance 30s and renew for 120s
+    fakeNow += 30 * 1000;
+    const renewed = store.renewSeat({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      ttl_sec: 120,
+    });
+    assert.equal(renewed.seat.ttl_sec, 120);
+
+    // Advance 121s -> seat expires
+    fakeNow += 121 * 1000;
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          seat_secret: w1.seat_secret,
+          idempotency_key: 'after-exp',
+          items: [{ title: 'Expired write' }],
+        }),
+      (err) => err.code === ERROR_CODES.SEAT_EXPIRED
+    );
+
+    // Newcomer can now take the freed seat
+    const w2 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w2', ttl_sec: 60 });
+    assert.equal(w2.seat.node_id, 'w2');
+  } finally {
+    store.close();
+  }
+});
+
+test('21. atomic self-claim race between 2 workers + CLI seat commands', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-seat-cli-'));
+  const dbPath = path.join(tmpDir, 'ledger.db');
+  const run = (args, env = {}) =>
+    JSON.parse(
+      execFileSync(process.execPath, [BIN, ...args], {
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+      })
+    );
+
+  try {
+    const created = run([
+      'create', '--db', dbPath, '--workflow', 'wf_race', '--run', 'r1', '--room-mode', 'orchestrator',
+    ]);
+    const leader = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'leader-1']);
+    const w1 = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'w1', '--ttl', '120']);
+    const w2 = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'w2', '--ttl', '120']);
+
+    assert.equal(leader.seat.role, 'leader');
+    assert.equal(w1.seat.role, 'worker');
+    assert.equal(w2.seat.role, 'worker');
+
+    // Leader adds unassigned item using LEDGER_SECRET env
+    const added = run(
+      [
+        'add-items', '--db', dbPath, '--ledger', created.ledger_id, '--key', 'k-add',
+        '--json', JSON.stringify([{ title: 'Unassigned task' }]),
+      ],
+      { LEDGER_SECRET: leader.seat_secret }
+    );
+    const itemId = added.items[0].item_id;
+
+    // Worker 1 atomically self-claims and sets status=doing (even though can_add_item=0)
+    const claimed = run(
+      [
+        'update-item', '--db', dbPath, '--ledger', created.ledger_id, '--key', 'k-claim-1',
+        '--item', itemId,
+        '--json', JSON.stringify({ expected_version: 1, set: { assignee_node_id: 'w1', status: 'doing' } }),
+      ],
+      { LEDGER_SECRET: w1.seat_secret }
+    );
+    assert.equal(claimed.item.assignee_node_id, 'w1');
+    assert.equal(claimed.item.status, 'doing');
+    assert.equal(claimed.item.version, 2);
+
+    // Worker 2 racing with version 1 fails with version_conflict; even with version 2 fails with permission_denied
+    const store = new LedgerStore(dbPath);
+    try {
+      assert.throws(
+        () =>
+          store.ledgerUpdateItem({
+            ledger_id: created.ledger_id,
+            seat_secret: w2.seat_secret,
+            idempotency_key: 'k-claim-2a',
+            item_id: itemId,
+            expected_version: 1,
+            set: { assignee_node_id: 'w2', status: 'doing' },
+          }),
+        (err) => err.code === ERROR_CODES.VERSION_CONFLICT
+      );
+      assert.throws(
+        () =>
+          store.ledgerUpdateItem({
+            ledger_id: created.ledger_id,
+            seat_secret: w2.seat_secret,
+            idempotency_key: 'k-claim-2b',
+            item_id: itemId,
+            expected_version: 2,
+            set: { status: 'done' },
+          }),
+        (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+      );
+    } finally {
+      store.close();
+    }
+
+    // List seats never leaks secret_hash
+    const seatList = run(['seats', '--db', dbPath, '--ledger', created.ledger_id]);
+    assert.equal(seatList.seats.length, 3);
+    assert.equal(seatList.seats[0].secret_hash, undefined);
+
+    // Renew & release via CLI
+    run(['renew', '--db', dbPath, '--ledger', created.ledger_id, '--ttl', '240'], {
+      LEDGER_SECRET: w1.seat_secret,
+    });
+    run(['release', '--db', dbPath, '--ledger', created.ledger_id, '--target', 'w2'], {
+      LEDGER_SECRET: leader.seat_secret,
+    });
+    const afterRelease = run(['seats', '--db', dbPath, '--ledger', created.ledger_id]);
+    assert.equal(afterRelease.seats.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('22. blocked_by dependency gate prevents claiming or starting until dependency is done, and replays cleanly', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_dep', run_id: 'r1', room_mode: 'team' });
+    const p1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p1', ttl_sec: 120 });
+    const p2 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'p2', ttl_sec: 120 });
+
+    const added = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'dep-add',
+      items: [
+        { title: 'Step 1: Define API schema' },
+        { title: 'Step 2: Implement client', blocked_by: ['ITEM-001'] },
+      ],
+    });
+    const item1 = added.items[0];
+    const item2 = added.items[1];
+    assert.deepEqual(item2.blocked_by, ['ITEM-001']);
+
+    // p2 cannot self-claim item2 while ITEM-001 is still todo
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: p2.seat_secret,
+          idempotency_key: 'claim-blocked',
+          item_id: item2.item_id,
+          expected_version: 1,
+          set: { assignee_node_id: 'p2', status: 'doing' },
+        }),
+      (err) => err.code === ERROR_CODES.ITEM_BLOCKED_BY_DEPENDENCY && err.details.unresolved.includes('ITEM-001')
+    );
+
+    // p1 completes ITEM-001
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'p1-start',
+      item_id: item1.item_id,
+      expected_version: 1,
+      set: { assignee_node_id: 'p1', status: 'doing' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'p1-done',
+      item_id: item1.item_id,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+
+    // Now p2 can atomically self-claim and start ITEM-002
+    const claimed = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p2.seat_secret,
+      idempotency_key: 'p2-claim-ok',
+      item_id: item2.item_id,
+      expected_version: 1,
+      set: { assignee_node_id: 'p2', status: 'doing' },
+    });
+    assert.equal(claimed.item.status, 'doing');
+    assert.equal(claimed.item.assignee_node_id, 'p2');
+
+    const replay = store.replayLedger(ledger.ledger_id);
+    assert.equal(replay.ok, true, JSON.stringify(replay.mismatches));
+  } finally {
+    store.close();
+  }
+});
+
+test('23. ledger_message is append-only, gates broadcast, supports per-node ack and piggyback unread_messages', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_msg', run_id: 'r1', room_mode: 'orchestrator' });
+    const leader = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'lead' });
+    const w1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', ttl_sec: 120 });
+    const w2 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w2', ttl_sec: 120 });
+
+    // Worker cannot broadcast in orchestrator mode
+    assert.throws(
+      () =>
+        store.sendMessage({
+          ledger_id: ledger.ledger_id,
+          seat_secret: w1.seat_secret,
+          to_node_id: '*',
+          kind: 'info',
+          body: 'Unauthorized broadcast',
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Leader broadcasts to room
+    const bcast = store.sendMessage({
+      ledger_id: ledger.ledger_id,
+      seat_secret: leader.seat_secret,
+      to_node_id: '*',
+      kind: 'decision',
+      body: 'Use REST v2 contract',
+    });
+
+    // Worker 1 sends conflict message directly to Worker 2
+    const dm = store.sendMessage({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w1.seat_secret,
+      to_node_id: 'w2',
+      kind: 'conflict',
+      body: 'Both editing store.js',
+      correlation_id: bcast.message.message_id,
+    });
+
+    // Immutability triggers on ledger_message
+    assert.throws(
+      () =>
+        store.db
+          .prepare("UPDATE ledger_message SET body = 'tamper' WHERE message_id = ?")
+          .run(dm.message.message_id),
+      /ledger_message is append-only/
+    );
+    assert.throws(
+      () =>
+        store.db
+          .prepare('DELETE FROM ledger_message WHERE message_id = ?')
+          .run(dm.message.message_id),
+      /ledger_message is append-only/
+    );
+
+    // Worker 2 gets piggyback unread_messages = 2 on renewSeat
+    const renewed = store.renewSeat({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w2.seat_secret,
+      ttl_sec: 180,
+    });
+    assert.equal(renewed.unread_messages, 2);
+
+    // Read inbox & ack per-node (w2 acks broadcast; w1 still sees it unread!)
+    const w2Inbox = store.readInbox({ ledger_id: ledger.ledger_id, seat_secret: w2.seat_secret });
+    assert.equal(w2Inbox.messages.length, 2);
+
+    const ackRes = store.ackMessages({
+      ledger_id: ledger.ledger_id,
+      seat_secret: w2.seat_secret,
+      message_ids: [bcast.message.message_id, dm.message.message_id],
+    });
+    assert.equal(ackRes.acked, 2);
+    assert.equal(ackRes.unread_messages, 0);
+
+    const w1Inbox = store.readInbox({ ledger_id: ledger.ledger_id, seat_secret: w1.seat_secret });
+    assert.equal(w1Inbox.messages.length, 1);
+    assert.equal(w1Inbox.messages[0].message_id, bcast.message.message_id);
+  } finally {
+    store.close();
+  }
+});
+
+test('24. CLI ledger watch --once wakes up and exits 0 as soon as a new message arrives', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-watch-'));
+  const dbPath = path.join(tmpDir, 'ledger.db');
+  const run = (args, env = {}) =>
+    JSON.parse(
+      execFileSync(process.execPath, [BIN, ...args], {
+        encoding: 'utf8',
+        env: { ...process.env, ...env },
+      })
+    );
+
+  try {
+    const created = run(['create', '--db', dbPath, '--workflow', 'wf_w', '--run', 'r1', '--room-mode', 'team']);
+    const p1 = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'p1', '--ttl', '120']);
+    const p2 = run(['join', '--db', dbPath, '--ledger', created.ledger_id, '--node', 'p2', '--ttl', '120']);
+
+    const watchPromise = new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [BIN, 'watch', '--db', dbPath, '--ledger', created.ledger_id, '--since-seq', '0', '--once', '--interval', '100', '--timeout', '10'],
+        { env: { ...process.env, LEDGER_SECRET: p2.seat_secret } }
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+    // Send message from p1 after 150ms
+    await new Promise((r) => setTimeout(r, 150));
+    run(
+      [
+        'send', '--db', dbPath, '--ledger', created.ledger_id,
+        '--to', 'p2', '--kind', 'question', '--body', 'Ready to integrate?',
+      ],
+      { LEDGER_SECRET: p1.seat_secret }
+    );
+
+    const { code, stdout } = await watchPromise;
+    assert.equal(code, 0);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.timed_out, false);
+    assert.equal(parsed.messages.length, 1);
+    assert.equal(parsed.messages[0].body, 'Ready to integrate?');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

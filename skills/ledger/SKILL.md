@@ -36,12 +36,19 @@ Ledger replaces ad-hoc markdown task lists with a 6-table event-sourced SQLite s
 
 ```sh
 ledger init --db .ledger/ledger.db
-ledger create --db .ledger/ledger.db --workflow <wf> --run <run>
-ledger grant --db .ledger/ledger.db --ledger <id> --node <node> --can-add-item --update-scope all --can-add-column
+ledger create --db .ledger/ledger.db --workflow <wf> --run <run> --room-mode orchestrator
+ledger join --db .ledger/ledger.db --ledger <id> --node <node> --ttl 300
+ledger seats --db .ledger/ledger.db --ledger <id>
+ledger send --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --to <node|*> --kind conflict --body "..."
+ledger inbox --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --since-seq 0
+ledger ack --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --ids <lm_1,lm_2>
+ledger watch --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --since-seq 0 --once --timeout 300
+ledger renew --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --ttl 300
+ledger release --db .ledger/ledger.db --ledger <id> --secret <lsec_...>
 ledger read --db .ledger/ledger.db --ledger <id>
-ledger add-column --db .ledger/ledger.db --ledger <id> --actor node:<node> --key <key> --json '<col>'
-ledger add-items --db .ledger/ledger.db --ledger <id> --actor node:<node> --key <key> --json '<items>'
-ledger update-item --db .ledger/ledger.db --ledger <id> --actor node:<node> --key <key> --item <item_id> --json '<patch>'
+ledger add-column --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --key <key> --json '<col>'
+ledger add-items --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --key <key> --json '<items>'
+ledger update-item --db .ledger/ledger.db --ledger <id> --secret <lsec_...> --key <key> --item <item_id> --json '<patch>'
 ledger close --db .ledger/ledger.db --ledger <id>
 ledger replay --db .ledger/ledger.db --ledger <id>
 ledger export --db .ledger/ledger.db --ledger <id> --format markdown --out ledger.md

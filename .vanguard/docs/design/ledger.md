@@ -25,16 +25,19 @@ Ledger is an event-sourced SQLite work ledger for multi-agent workflows. Each wo
 - **Request**: A single write invocation recorded in `ledger_request` (`request_id`, prefix `lr_`) for idempotency and retry safety.
 - **Event**: An immutable state transition recorded in `ledger_event` (`event_id`, prefix `le_`). `ledger_event` is the source of truth; `ledger_item` is its materialized view.
 
-## 2. Six-Table Data Model
+## 2. Nine-Table Data Model
 
 | Table | Role |
 | --- | --- |
-| `ledger` | Ledger metadata, lifecycle status, and monotonic counters |
+| `ledger` | Ledger metadata, room configuration, lifecycle status, and counters |
 | `ledger_grant` | Per-node write permissions on a ledger |
+| `ledger_seat` | Active and historical seat leases with hashed secrets |
 | `ledger_column` | Custom column declarations for a ledger |
 | `ledger_item` | Materialized current state of each work item |
 | `ledger_request` | Immutable idempotency log mapping request keys to responses |
 | `ledger_event` | Append-only event log (source of truth) |
+| `ledger_message` | Append-only room mailbox for peer and broadcast messages |
+| `ledger_message_ack` | Per-node acknowledgment receipts for mailbox messages |
 
 ## 3. Connection PRAGMAs and Transaction Protocol
 
@@ -78,15 +81,38 @@ CREATE TABLE IF NOT EXISTS ledger (
   workflow_id  TEXT NOT NULL,
   run_id       TEXT NOT NULL,
   name         TEXT NOT NULL DEFAULT 'main',
+  room_mode    TEXT NOT NULL DEFAULT 'orchestrator'
+                 CHECK (room_mode IN ('orchestrator','team')),
+  max_seats    INTEGER CHECK (max_seats IS NULL OR max_seats >= 1),
+  max_ttl_sec  INTEGER NOT NULL DEFAULT 1800
+                 CHECK (max_ttl_sec BETWEEN 10 AND 86400),
   status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
   last_seq     INTEGER NOT NULL DEFAULT 0,
   last_item_no INTEGER NOT NULL DEFAULT 0,
+  last_msg_seq INTEGER NOT NULL DEFAULT 0,
   project_id   TEXT,
   created_at   TEXT NOT NULL,
   closed_at    TEXT,
   UNIQUE (run_id, name)
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id);
+
+CREATE TABLE IF NOT EXISTS ledger_seat (
+  seat_id     TEXT PRIMARY KEY NOT NULL,
+  ledger_id   TEXT NOT NULL REFERENCES ledger(ledger_id),
+  role        TEXT NOT NULL CHECK (role IN ('leader','worker')),
+  node_id     TEXT NOT NULL,
+  secret_hash TEXT NOT NULL,
+  ttl_sec     INTEGER,
+  claimed_at  TEXT NOT NULL,
+  expires_at  TEXT,
+  released_at TEXT,
+  released_by TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_seat_one_leader
+  ON ledger_seat (ledger_id) WHERE role = 'leader' AND released_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_seat_active_node
+  ON ledger_seat (ledger_id, node_id) WHERE released_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS ledger_grant (
   ledger_id      TEXT NOT NULL REFERENCES ledger(ledger_id),
@@ -143,6 +169,8 @@ CREATE TABLE IF NOT EXISTS ledger_item (
   assignee_node_id    TEXT,
   status              TEXT NOT NULL DEFAULT 'todo'
                         CHECK (status IN ('todo','doing','done','concern','blocked')),
+  blocked_by          TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(blocked_by) AND json_type(blocked_by) = 'array'),
   refs                TEXT NOT NULL DEFAULT '{}'
                         CHECK (json_valid(refs) AND json_type(refs) = 'object'),
   latest_note         TEXT,
@@ -228,6 +256,43 @@ WHEN EXISTS (SELECT 1 FROM ledger_request
 BEGIN SELECT RAISE(ABORT, 'ledger_request is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS trg_ledger_request_no_delete BEFORE DELETE ON ledger_request
 BEGIN SELECT RAISE(ABORT, 'ledger_request is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS ledger_message (
+  message_id     TEXT PRIMARY KEY NOT NULL,
+  ledger_id      TEXT NOT NULL REFERENCES ledger(ledger_id),
+  seq            INTEGER NOT NULL,
+  from_type      TEXT NOT NULL CHECK (from_type IN ('node','user','system')),
+  from_id        TEXT NOT NULL,
+  to_node_id     TEXT NOT NULL,
+  kind           TEXT NOT NULL DEFAULT 'info'
+                   CHECK (kind IN ('info','question','conflict','decision')),
+  item_id        TEXT,
+  correlation_id TEXT,
+  body           TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 32768),
+  created_at     TEXT NOT NULL,
+  UNIQUE (ledger_id, seq),
+  FOREIGN KEY (ledger_id, item_id) REFERENCES ledger_item (ledger_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_message_inbox
+  ON ledger_message (ledger_id, to_node_id, seq);
+
+CREATE TABLE IF NOT EXISTS ledger_message_ack (
+  ledger_id  TEXT NOT NULL REFERENCES ledger(ledger_id),
+  message_id TEXT NOT NULL REFERENCES ledger_message(message_id),
+  node_id    TEXT NOT NULL,
+  acked_at   TEXT NOT NULL,
+  PRIMARY KEY (message_id, node_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_update BEFORE UPDATE ON ledger_message
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_delete BEFORE DELETE ON ledger_message
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_replace BEFORE INSERT ON ledger_message
+WHEN EXISTS (SELECT 1 FROM ledger_message
+             WHERE message_id = NEW.message_id
+                OR (ledger_id = NEW.ledger_id AND seq = NEW.seq))
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
 ```
 
 Foreign keys omit `ON DELETE CASCADE` on `ledger_event`, `ledger_request`, and `ledger_item`. Deleting a ledger that still holds records fails closed.
@@ -247,6 +312,7 @@ Foreign keys omit `ON DELETE CASCADE` on `ledger_event`, `ledger_request`, and `
 - Transitioning to `done` or `concern` requires every active (`deprecated_at IS NULL`) custom column with `required_for_done = 1` to have a non-null value in `ext`.
 - Adding a new `required_for_done = 1` column mid-run does not retroactively invalidate items already in `done` or `concern`; it applies to subsequent transitions into `done` or `concern`.
 - Required notes must be non-empty after trimming whitespace and must not exceed 4,000 characters.
+- **Dependency gate (`blocked_by`)**: `blocked_by` holds an array of item `code` strings within the same ledger (structural field, requires `can_add_item = 1` to edit; self-reference rejected with `invalid_input`). Claiming an unassigned item or transitioning an item to `doing`, `done`, or `concern` fails with `item_blocked_by_dependency` while any referenced dependency item is not in status `done`.
 
 ### Archive and Unarchive
 
@@ -303,6 +369,7 @@ Type mismatches fail with `invalid_ext_value` naming the offending key and reaso
 Permissions are seeded in `ledger_grant` when a ledger is created and remain frozen for the duration of the run. Actors with `actor_type` of `user` or `system` bypass node-level grant checks unless explicitly restricted by the host application.
 
 - `can_add_item = 1`: Allows `ledger_add_items`, modifying item structural fields (`title`, `description`, `assignee_node_id`, `parent_id`, `position`), and `archive`/`unarchive`.
+- **Atomic self-claim**: A node with `update_scope` of `assigned` or `all` (even when `can_add_item = 0`) may set `assignee_node_id = actor_id` on an item whose current `assignee_node_id` is `NULL`, provided `expected_version` matches. The claim may be combined with `status`, `ext`, or `refs` in the same atomic `ledger_update_item` call.
 - `update_scope`:
   - `none`: Read-only on item updates.
   - `assigned`: Allows updating `status`, `note`, `refs`, and `row`-policy `ext` keys only on items where `assignee_node_id = actor_id`.
@@ -310,6 +377,29 @@ Permissions are seeded in `ledger_grant` when a ledger is created and remain fro
 - `can_add_column = 1`: Allows `ledger_add_column` and `ledger_update_column` (subject to the creator or `can_add_item` rule).
 - `write_policy = 'owner'`: Only the actor that created the column may write that key in `ext`, across any non-archived item in the ledger.
 - Reading (`ledger_read`) is always allowed for any actor with access to the ledger.
+
+### Room Seats, Leases, and Capabilities (`ledger_seat`)
+
+A ledger optionally operates in seat-managed mode supporting two room topologies:
+
+- **`orchestrator` room** (default): Allows 1 active `leader` seat (infinite TTL, full grants, and authority to release any `worker` seat) plus up to `max_seats` active `worker` seats (bounded TTL, `update_scope = 'assigned'`, atomic self-claim). When an agent calls `joinSeat` with `prefer_role = 'auto'`, the first caller claims the `leader` seat; subsequent callers claim `worker` seats.
+- **`team` room**: Allows 0 `leader` seats and up to `max_seats` equal `worker` (peer) seats (`can_add_item = 1`, `update_scope = 'assigned'`, `can_add_column = 1`, atomic self-claim, bounded TTL). Requesting `prefer_role = 'leader'` fails with `seat_role_unavailable`.
+
+Seat rules:
+
+1. **Hashed secrets**: `joinSeat` generates a random `seat_secret` (`lsec_` prefix), stores only `SHA-256(seat_secret)` in `ledger_seat.secret_hash`, and returns the plaintext `seat_secret` once.
+2. **TTL bounds**: Every `worker` seat requires an integer `ttl_sec` within `[10, ledger.max_ttl_sec]` (else `invalid_ttl`). `renewSeat` extends `expires_at` by `ttl_sec`. Stale worker seats (`expires_at <= now`) are marked released (`released_by = 'ttl_expired'`) at the start of any seat or write transaction.
+3. **Seat authentication**: On any ledger that has at least one `ledger_seat` row, every `node` write must present an active `seat_secret`. Missing or unknown secrets fail with `invalid_seat_secret`; expired or released secrets fail with `seat_expired`; presenting a secret belonging to a different `actor.id` fails with `permission_denied`.
+4. **Release paths**: A seat can be released by its own holder (`seat_secret`), by the active `leader` (`seat_secret` + `target_node_id`), or by a host `user`/`system` override (`force_actor` + `target_node_id`, including recovering from a crashed leader).
+
+### Room Mailbox (`ledger_message` and `ledger_message_ack`)
+
+Agents coordinate across parallel tasks via an append-only room mailbox without mutating `ledger_item.version`:
+
+- **Message kinds**: `info`, `question`, `conflict`, `decision`.
+- **Addressing**: `to_node_id` targets a specific `node_id` or `*` (room broadcast). In `orchestrator` rooms, broadcast (`*`) requires `leader` or `can_add_item = 1` (else `permission_denied`); in `team` rooms, all peers may broadcast.
+- **Bounds**: `body` is 1..32,768 UTF-8 bytes; each non-broadcast recipient holds at most 262,144 unacknowledged bytes (else `inbox_full`).
+- **Delivery and wakeup**: Agents pull unread messages by monotonic cursor (`since_seq`), receive an `unread_messages` count piggybacked on `ledger_update_item` and `renewSeat`, acknowledge messages per-node in `ledger_message_ack`, or run `ledger watch --once` as a background task that exits `0` as soon as a matching message arrives.
 
 ## 8. Five Tools, Concurrency, Refs, and Replay
 
@@ -382,6 +472,14 @@ The engine provides a read-only export view (`exportLedger` / `ledger export`) s
 | `unknown_column` | Undeclared key written to `ext` |
 | `invalid_ext_value` | Value in `ext` fails column type validation |
 | `invalid_input` | Malformed argument, reserved key, invalid URL, or archive combined with `set` |
+| `room_full` | Active worker seats reached `ledger.max_seats` |
+| `seat_already_taken` | Leader seat already occupied or `node_id` already holds an active seat |
+| `seat_role_unavailable` | Leader role requested in a `team` room |
+| `invalid_ttl` | Worker `ttl_sec` outside `[10, ledger.max_ttl_sec]` |
+| `invalid_seat_secret` | Missing or unrecognized `seat_secret` on a seat-managed ledger |
+| `seat_expired` | Presented `seat_secret` belongs to a released or TTL-expired seat |
+| `item_blocked_by_dependency` | Item cannot be claimed or started while a `blocked_by` item is not `done` |
+| `inbox_full` | Target recipient has exceeded 262,144 unacknowledged bytes in `ledger_message` |
 
 ## 12. Verification Suite
 

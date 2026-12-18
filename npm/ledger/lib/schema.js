@@ -6,15 +6,38 @@ CREATE TABLE IF NOT EXISTS ledger (
   workflow_id  TEXT NOT NULL,
   run_id       TEXT NOT NULL,
   name         TEXT NOT NULL DEFAULT 'main',
+  room_mode    TEXT NOT NULL DEFAULT 'orchestrator'
+                 CHECK (room_mode IN ('orchestrator','team')),
+  max_seats    INTEGER CHECK (max_seats IS NULL OR max_seats >= 1),
+  max_ttl_sec  INTEGER NOT NULL DEFAULT 1800
+                 CHECK (max_ttl_sec BETWEEN 10 AND 86400),
   status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
   last_seq     INTEGER NOT NULL DEFAULT 0,
   last_item_no INTEGER NOT NULL DEFAULT 0,
+  last_msg_seq INTEGER NOT NULL DEFAULT 0,
   project_id   TEXT,
   created_at   TEXT NOT NULL,
   closed_at    TEXT,
   UNIQUE (run_id, name)
 );
 CREATE INDEX IF NOT EXISTS idx_ledger_project ON ledger(project_id);
+
+CREATE TABLE IF NOT EXISTS ledger_seat (
+  seat_id     TEXT PRIMARY KEY NOT NULL,
+  ledger_id   TEXT NOT NULL REFERENCES ledger(ledger_id),
+  role        TEXT NOT NULL CHECK (role IN ('leader','worker')),
+  node_id     TEXT NOT NULL,
+  secret_hash TEXT NOT NULL,
+  ttl_sec     INTEGER,
+  claimed_at  TEXT NOT NULL,
+  expires_at  TEXT,
+  released_at TEXT,
+  released_by TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_seat_one_leader
+  ON ledger_seat (ledger_id) WHERE role = 'leader' AND released_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_seat_active_node
+  ON ledger_seat (ledger_id, node_id) WHERE released_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS ledger_grant (
   ledger_id      TEXT NOT NULL REFERENCES ledger(ledger_id),
@@ -71,6 +94,8 @@ CREATE TABLE IF NOT EXISTS ledger_item (
   assignee_node_id    TEXT,
   status              TEXT NOT NULL DEFAULT 'todo'
                         CHECK (status IN ('todo','doing','done','concern','blocked')),
+  blocked_by          TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(blocked_by) AND json_type(blocked_by) = 'array'),
   refs                TEXT NOT NULL DEFAULT '{}'
                         CHECK (json_valid(refs) AND json_type(refs) = 'object'),
   latest_note         TEXT,
@@ -156,6 +181,43 @@ WHEN EXISTS (SELECT 1 FROM ledger_request
 BEGIN SELECT RAISE(ABORT, 'ledger_request is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS trg_ledger_request_no_delete BEFORE DELETE ON ledger_request
 BEGIN SELECT RAISE(ABORT, 'ledger_request is immutable'); END;
+
+CREATE TABLE IF NOT EXISTS ledger_message (
+  message_id     TEXT PRIMARY KEY NOT NULL,
+  ledger_id      TEXT NOT NULL REFERENCES ledger(ledger_id),
+  seq            INTEGER NOT NULL,
+  from_type      TEXT NOT NULL CHECK (from_type IN ('node','user','system')),
+  from_id        TEXT NOT NULL,
+  to_node_id     TEXT NOT NULL,
+  kind           TEXT NOT NULL DEFAULT 'info'
+                   CHECK (kind IN ('info','question','conflict','decision')),
+  item_id        TEXT,
+  correlation_id TEXT,
+  body           TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 32768),
+  created_at     TEXT NOT NULL,
+  UNIQUE (ledger_id, seq),
+  FOREIGN KEY (ledger_id, item_id) REFERENCES ledger_item (ledger_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_message_inbox
+  ON ledger_message (ledger_id, to_node_id, seq);
+
+CREATE TABLE IF NOT EXISTS ledger_message_ack (
+  ledger_id  TEXT NOT NULL REFERENCES ledger(ledger_id),
+  message_id TEXT NOT NULL REFERENCES ledger_message(message_id),
+  node_id    TEXT NOT NULL,
+  acked_at   TEXT NOT NULL,
+  PRIMARY KEY (message_id, node_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_update BEFORE UPDATE ON ledger_message
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_delete BEFORE DELETE ON ledger_message
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_message_no_replace BEFORE INSERT ON ledger_message
+WHEN EXISTS (SELECT 1 FROM ledger_message
+             WHERE message_id = NEW.message_id
+                OR (ledger_id = NEW.ledger_id AND seq = NEW.seq))
+BEGIN SELECT RAISE(ABORT, 'ledger_message is append-only'); END;
 `;
 
 module.exports = { SCHEMA_SQL };

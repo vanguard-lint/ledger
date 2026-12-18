@@ -29,7 +29,7 @@ Use it when multiple agents coordinate on shared tasks and need retry-safe write
 - **Typed extension without DDL** — core columns stay fixed while agents declare up to 20 typed custom columns in `ledger_column` and store values in `ext`.
 - **Retry-safe writes** — every write request is keyed by `(ledger_id, actor, idempotency_key, attempt)` with its response computed before insert.
 - **Optimistic concurrency** — field mutations require `expected_version` and reject stale writes with `version_conflict`; note-only updates append freely.
-- **Node-level grants** — `ledger_grant` separates who can add or archive items, who can update assigned or all rows, and which columns allow owner-only writes.
+- **Node-level grants & room seats** — supports both Orchestrator rooms (1 infinite-TTL leader seat + N TTL worker seats) and Agent Teams rooms (N equal peer seats) with hashed `seat_secret` capabilities and atomic self-claim.
 - **Five operations** — agents interact solely through `ledger_read`, `ledger_add_items`, `ledger_update_item`, `ledger_add_column`, and `ledger_update_column`.
 
 ## Install
@@ -90,8 +90,16 @@ ledger export --ledger <id> --format csv --out ledger.csv
 | Command | Role |
 | --- | --- |
 | `ledger init` | Create the SQLite database and apply schema triggers |
-| `ledger create` | Open a new ledger for a workflow run |
+| `ledger create` | Open a new ledger (`--room-mode orchestrator|team`, `--max-seats`, `--max-ttl`) |
 | `ledger grant` | Seed per-node permissions in `ledger_grant` |
+| `ledger join` | Claim a room seat (`leader` or `worker` with TTL) and get `seat_secret` |
+| `ledger renew` | Extend an active worker seat's TTL lease |
+| `ledger release` | Release own seat, release a worker as leader, or force-release as host |
+| `ledger seats` | List active room seats (secrets are never shown) |
+| `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) |
+| `ledger inbox` | Pull unread messages after `--since-seq` |
+| `ledger ack` | Mark message IDs as acknowledged for the calling node |
+| `ledger watch` | Background listener: exits `0` with JSON as soon as a message arrives |
 | `ledger read` | Read metadata, columns, items, and optional events |
 | `ledger add-items` | Batch-add items in one idempotent request |
 | `ledger update-item` | Update fields, `ext`, `refs`, archive state, or note |

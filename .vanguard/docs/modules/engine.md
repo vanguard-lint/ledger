@@ -38,8 +38,16 @@ All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit mac
 | Command | Role |
 | --- | --- |
 | `ledger init` | Create or open the SQLite database and apply schema DDL |
-| `ledger create` | Create a new open ledger for a workflow run |
+| `ledger create` | Create a new open ledger (`--room-mode orchestrator|team`, `--max-seats`, `--max-ttl`) |
 | `ledger grant` | Set a node's permission row in `ledger_grant` |
+| `ledger join` | Claim a room seat (`leader` or `worker` with TTL) and print one-time `seat_secret` |
+| `ledger renew` | Extend an active worker seat's TTL lease |
+| `ledger release` | Release own seat, release a worker seat as leader, or force-release as host |
+| `ledger seats` | List active (or all) seats in a ledger without exposing secrets |
+| `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) to a node or `*` |
+| `ledger inbox` | Read unread or historical messages for a node after `--since-seq` |
+| `ledger ack` | Mark message IDs as acknowledged for the calling node |
+| `ledger watch` | Block until a new message arrives for a node (or `--timeout`), then print JSON and exit |
 | `ledger read` | Execute `ledger_read` and print JSON state |
 | `ledger add-items` | Execute `ledger_add_items` from JSON input |
 | `ledger update-item` | Execute `ledger_update_item` |

@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -11,6 +12,7 @@ const {
   LedgerError,
   COLUMN_TYPES,
   hashRequest,
+  hashSecret,
   validateActor,
   validateIdempotency,
   validateRefs,
@@ -22,13 +24,17 @@ const {
 } = require('./validation');
 
 const STRUCTURAL_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by',
 ]);
 
 const ALLOWED_SET_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by',
   'status', 'refs', 'ext',
 ]);
+
+const MESSAGE_KINDS = new Set(['info', 'question', 'conflict', 'decision']);
+const MAX_MESSAGE_BYTES = 32768;
+const MAX_INBOX_UNREAD_BYTES = 262144;
 
 function nowIso() {
   return new Date().toISOString();
@@ -37,6 +43,7 @@ function nowIso() {
 function parseItemRow(row) {
   return {
     ...row,
+    blocked_by: row.blocked_by ? JSON.parse(row.blocked_by) : [],
     refs: JSON.parse(row.refs),
     ext: JSON.parse(row.ext),
   };
@@ -60,9 +67,16 @@ function mergeRunContextRefs(baseRefs, runContext) {
   return merged;
 }
 
+function sanitizeSeatRow(row) {
+  if (!row) return null;
+  const { secret_hash, ...rest } = row;
+  return rest;
+}
+
 class LedgerStore {
-  constructor(dbPath = ':memory:') {
+  constructor(dbPath = ':memory:', options = {}) {
     this.dbPath = dbPath;
+    this._now = typeof options.now === 'function' ? options.now : () => Date.now();
     if (dbPath !== ':memory:') {
       const dir = path.dirname(path.resolve(dbPath));
       fs.mkdirSync(dir, { recursive: true });
@@ -74,6 +88,31 @@ class LedgerStore {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
     this.db.exec(SCHEMA_SQL);
+    this._migrateSchema();
+  }
+
+  _nowIso(offsetMs = 0) {
+    return new Date(this._now() + offsetMs).toISOString();
+  }
+
+  _migrateSchema() {
+    const cols = this.db.prepare('PRAGMA table_info(ledger)').all().map((c) => c.name);
+    if (!cols.includes('room_mode')) {
+      this.db.exec("ALTER TABLE ledger ADD COLUMN room_mode TEXT NOT NULL DEFAULT 'orchestrator'");
+    }
+    if (!cols.includes('max_seats')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN max_seats INTEGER');
+    }
+    if (!cols.includes('max_ttl_sec')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN max_ttl_sec INTEGER NOT NULL DEFAULT 1800');
+    }
+    if (!cols.includes('last_msg_seq')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN last_msg_seq INTEGER NOT NULL DEFAULT 0');
+    }
+    const itemCols = this.db.prepare('PRAGMA table_info(ledger_item)').all().map((c) => c.name);
+    if (!itemCols.includes('blocked_by')) {
+      this.db.exec("ALTER TABLE ledger_item ADD COLUMN blocked_by TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
   close() {
@@ -126,6 +165,66 @@ class LedgerStore {
     return new Set(rows.map((r) => r.code));
   }
 
+  _validateBlockedBy(blockedBy, itemCodes, selfCode = null) {
+    if (blockedBy === undefined) return [];
+    if (!Array.isArray(blockedBy)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'blocked_by must be an array of item codes');
+    }
+    const normalized = [];
+    for (const dep of blockedBy) {
+      if (typeof dep !== 'string' || !dep.trim()) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'each blocked_by entry must be a non-empty item code');
+      }
+      if (selfCode && dep === selfCode) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'item cannot depend on itself in blocked_by');
+      }
+      if (!itemCodes.has(dep)) {
+        throw new LedgerError(ERROR_CODES.ITEM_NOT_FOUND, `blocked_by item code not found: ${dep}`);
+      }
+      if (!normalized.includes(dep)) {
+        normalized.push(dep);
+      }
+    }
+    return normalized;
+  }
+
+  _assertDependenciesDoneInTx(ledgerId, blockedBy) {
+    if (!Array.isArray(blockedBy) || blockedBy.length === 0) return;
+    const unresolved = [];
+    const stmt = this.db.prepare(
+      'SELECT code, status, archived_at FROM ledger_item WHERE ledger_id = ? AND code = ?'
+    );
+    for (const depCode of blockedBy) {
+      const row = stmt.get(ledgerId, depCode);
+      if (!row || row.archived_at !== null || row.status !== 'done') {
+        unresolved.push(depCode);
+      }
+    }
+    if (unresolved.length > 0) {
+      throw new LedgerError(
+        ERROR_CODES.ITEM_BLOCKED_BY_DEPENDENCY,
+        `item is blocked by unfinished dependencies: ${unresolved.join(', ')}`,
+        { unresolved }
+      );
+    }
+  }
+
+  _countUnreadMessagesInTx(ledgerId, nodeId) {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+           FROM ledger_message m
+           LEFT JOIN ledger_message_ack a
+             ON a.message_id = m.message_id AND a.node_id = ?
+          WHERE m.ledger_id = ?
+            AND (m.to_node_id = ? OR m.to_node_id = '*')
+            AND NOT (m.from_type = 'node' AND m.from_id = ?)
+            AND a.message_id IS NULL`
+      )
+      .get(nodeId, ledgerId, nodeId, nodeId);
+    return row ? row.cnt : 0;
+  }
+
   _getColumnsMap(ledgerId) {
     const rows = this.db
       .prepare('SELECT * FROM ledger_column WHERE ledger_id = ? ORDER BY position ASC')
@@ -137,13 +236,74 @@ class LedgerStore {
     return map;
   }
 
-  _executeIdempotentWrite({ ledgerId, actor, idempotencyKey, attempt = 1, op, requestPayload, execute }) {
+  _expireStaleSeatsInTx(ledgerId, nowStr) {
+    this.db
+      .prepare(
+        `UPDATE ledger_seat
+            SET released_at = expires_at,
+                released_by = 'ttl_expired'
+          WHERE ledger_id = ?
+            AND released_at IS NULL
+            AND expires_at IS NOT NULL
+            AND expires_at <= ?`
+      )
+      .run(ledgerId, nowStr);
+  }
+
+  _resolveActorWithSeatInTx(ledgerId, actor, seatSecret, nowStr) {
+    this._expireStaleSeatsInTx(ledgerId, nowStr);
+    const hasSeats = Boolean(
+      this.db.prepare('SELECT 1 FROM ledger_seat WHERE ledger_id = ? LIMIT 1').get(ledgerId)
+    );
+
+    if (actor && (actor.type === 'user' || actor.type === 'system') && !seatSecret) {
+      validateActor(actor);
+      return actor;
+    }
+
+    if (hasSeats || seatSecret !== undefined) {
+      if (typeof seatSecret !== 'string' || !seatSecret.trim()) {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_SEAT_SECRET,
+          'seat_secret is required on a seat-managed ledger'
+        );
+      }
+      const seat = this.db
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
+        .get(ledgerId, hashSecret(seatSecret));
+      if (!seat) {
+        throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
+      }
+      if (seat.released_at !== null) {
+        throw new LedgerError(
+          ERROR_CODES.SEAT_EXPIRED,
+          `seat "${seat.seat_id}" is no longer active (${seat.released_by || 'released'})`
+        );
+      }
+      if (actor !== undefined && actor !== null) {
+        validateActor(actor);
+        if (actor.type !== 'node' || actor.id !== seat.node_id) {
+          throw new LedgerError(
+            ERROR_CODES.PERMISSION_DENIED,
+            `seat_secret belongs to node "${seat.node_id}", not "${actor.type}:${actor.id}"`
+          );
+        }
+      }
+      return { type: 'node', id: seat.node_id };
+    }
+
     validateActor(actor);
+    return actor;
+  }
+
+  _executeIdempotentWrite({ ledgerId, actor, seatSecret = undefined, idempotencyKey, attempt = 1, op, requestPayload, execute }) {
     validateIdempotency(idempotencyKey, attempt);
     const requestHash = hashRequest(op, requestPayload);
 
     return this._withWriteTx(() => {
       const ledger = this._getLedgerOrThrow(ledgerId);
+      const timestamp = this._nowIso();
+      const effectiveActor = this._resolveActorWithSeatInTx(ledgerId, actor, seatSecret, timestamp);
 
       const existingReq = this.db
         .prepare(
@@ -152,7 +312,7 @@ class LedgerStore {
             WHERE ledger_id = ? AND actor_type = ? AND actor_id = ?
               AND idempotency_key = ? AND attempt = ?`
         )
-        .get(ledgerId, actor.type, actor.id, idempotencyKey, attempt);
+        .get(ledgerId, effectiveActor.type, effectiveActor.id, idempotencyKey, attempt);
 
       if (existingReq) {
         if (existingReq.request_hash === requestHash) {
@@ -169,13 +329,12 @@ class LedgerStore {
       }
 
       const requestId = generateUlid('lr_');
-      const timestamp = nowIso();
 
       const { response, commitMutations } = execute({
         ledger,
         requestId,
         timestamp,
-        actor,
+        actor: effectiveActor,
         attempt,
       });
 
@@ -190,8 +349,8 @@ class LedgerStore {
         .run(
           requestId,
           ledgerId,
-          actor.type,
-          actor.id,
+          effectiveActor.type,
+          effectiveActor.id,
           idempotencyKey,
           attempt,
           requestHash,
@@ -206,27 +365,505 @@ class LedgerStore {
 
   // --- Lifecycle helpers ---
 
-  createLedger({ workflow_id, run_id, name = 'main', project_id = null, grants = [] }) {
+  createLedger({
+    workflow_id,
+    run_id,
+    name = 'main',
+    project_id = null,
+    room_mode = 'orchestrator',
+    max_seats = null,
+    max_ttl_sec = 1800,
+    grants = [],
+  }) {
     if (typeof workflow_id !== 'string' || !workflow_id.trim()) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'workflow_id is required');
     }
     if (typeof run_id !== 'string' || !run_id.trim()) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'run_id is required');
     }
+    if (!['orchestrator', 'team'].includes(room_mode)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid room_mode: ${room_mode}`);
+    }
+    if (max_seats !== null && (!Number.isInteger(max_seats) || max_seats < 1)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'max_seats must be null or a positive integer');
+    }
+    if (!Number.isInteger(max_ttl_sec) || max_ttl_sec < 10 || max_ttl_sec > 86400) {
+      throw new LedgerError(ERROR_CODES.INVALID_TTL, 'max_ttl_sec must be an integer between 10 and 86400');
+    }
     return this._withWriteTx(() => {
       const ledgerId = generateUlid('lg_');
-      const createdAt = nowIso();
+      const createdAt = this._nowIso();
       this.db
         .prepare(
-          `INSERT INTO ledger (ledger_id, workflow_id, run_id, name, status, last_seq, last_item_no, project_id, created_at)
-           VALUES (?, ?, ?, ?, 'open', 0, 0, ?, ?)`
+          `INSERT INTO ledger
+             (ledger_id, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, status, last_seq, last_item_no, project_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)`
         )
-        .run(ledgerId, workflow_id, run_id, name, project_id, createdAt);
+        .run(ledgerId, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, project_id, createdAt);
 
       for (const g of grants) {
         this._upsertGrantInTx(ledgerId, g);
       }
       return this.db.prepare('SELECT * FROM ledger WHERE ledger_id = ?').get(ledgerId);
+    });
+  }
+
+  // --- Room Seats (Leader Election, Worker Leases, Capabilities) ---
+
+  joinSeat({ ledger_id, node_id, prefer_role = 'auto', ttl_sec = 300 }) {
+    if (typeof node_id !== 'string' || !node_id.trim()) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'node_id is required');
+    }
+    if (!['auto', 'leader', 'worker'].includes(prefer_role)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid prefer_role: ${prefer_role}`);
+    }
+
+    return this._withWriteTx(() => {
+      const ledger = this._getLedgerOrThrow(ledger_id);
+      if (ledger.status === 'closed') {
+        throw new LedgerError(ERROR_CODES.LEDGER_CLOSED, `ledger "${ledger_id}" is closed`);
+      }
+
+      const nowStr = this._nowIso();
+      this._expireStaleSeatsInTx(ledger_id, nowStr);
+
+      const existingNode = this.db
+        .prepare('SELECT seat_id FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+        .get(ledger_id, node_id);
+      if (existingNode) {
+        throw new LedgerError(
+          ERROR_CODES.SEAT_ALREADY_TAKEN,
+          `node "${node_id}" already holds an active seat`
+        );
+      }
+
+      let assignedRole;
+      if (ledger.room_mode === 'team') {
+        if (prefer_role === 'leader') {
+          throw new LedgerError(
+            ERROR_CODES.SEAT_ROLE_UNAVAILABLE,
+            'leader seat is not available in a team room'
+          );
+        }
+        assignedRole = 'worker';
+      } else {
+        const activeLeader = this.db
+          .prepare("SELECT seat_id FROM ledger_seat WHERE ledger_id = ? AND role = 'leader' AND released_at IS NULL")
+          .get(ledger_id);
+        if (prefer_role === 'leader') {
+          if (activeLeader) {
+            throw new LedgerError(ERROR_CODES.SEAT_ALREADY_TAKEN, 'leader seat is already occupied');
+          }
+          assignedRole = 'leader';
+        } else if (prefer_role === 'worker') {
+          assignedRole = 'worker';
+        } else {
+          assignedRole = activeLeader ? 'worker' : 'leader';
+        }
+      }
+
+      let effectiveTtl = null;
+      let expiresAt = null;
+      if (assignedRole === 'worker') {
+        if (!Number.isInteger(ttl_sec) || ttl_sec < 10 || ttl_sec > ledger.max_ttl_sec) {
+          throw new LedgerError(
+            ERROR_CODES.INVALID_TTL,
+            `worker ttl_sec must be an integer between 10 and ${ledger.max_ttl_sec}`
+          );
+        }
+        if (ledger.max_seats !== null) {
+          const { cnt } = this.db
+            .prepare("SELECT COUNT(*) AS cnt FROM ledger_seat WHERE ledger_id = ? AND role = 'worker' AND released_at IS NULL")
+            .get(ledger_id);
+          if (cnt >= ledger.max_seats) {
+            throw new LedgerError(
+              ERROR_CODES.ROOM_FULL,
+              `room has reached max_seats (${ledger.max_seats})`
+            );
+          }
+        }
+        effectiveTtl = ttl_sec;
+        expiresAt = this._nowIso(ttl_sec * 1000);
+      }
+
+      const seatId = generateUlid('ls_');
+      const seatSecret = `lsec_${crypto.randomBytes(32).toString('hex')}`;
+      const secretHash = hashSecret(seatSecret);
+
+      this.db
+        .prepare(
+          `INSERT INTO ledger_seat
+             (seat_id, ledger_id, role, node_id, secret_hash, ttl_sec, claimed_at, expires_at, released_at, released_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`
+        )
+        .run(seatId, ledger_id, assignedRole, node_id, secretHash, effectiveTtl, nowStr, expiresAt);
+
+      if (assignedRole === 'leader') {
+        this._upsertGrantInTx(ledger_id, {
+          node_id,
+          can_add_item: true,
+          update_scope: 'all',
+          can_add_column: true,
+        });
+      } else if (ledger.room_mode === 'team') {
+        this._upsertGrantInTx(ledger_id, {
+          node_id,
+          can_add_item: true,
+          update_scope: 'assigned',
+          can_add_column: true,
+        });
+      } else {
+        this._upsertGrantInTx(ledger_id, {
+          node_id,
+          can_add_item: false,
+          update_scope: 'assigned',
+          can_add_column: false,
+        });
+      }
+
+      const seat = sanitizeSeatRow(
+        this.db.prepare('SELECT * FROM ledger_seat WHERE seat_id = ?').get(seatId)
+      );
+      return { seat, seat_secret: seatSecret };
+    });
+  }
+
+  renewSeat({ ledger_id, seat_secret, ttl_sec }) {
+    if (typeof seat_secret !== 'string' || !seat_secret.trim()) {
+      throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'seat_secret is required');
+    }
+    return this._withWriteTx(() => {
+      const ledger = this._getLedgerOrThrow(ledger_id);
+      const nowStr = this._nowIso();
+      this._expireStaleSeatsInTx(ledger_id, nowStr);
+
+      const seat = this.db
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
+        .get(ledger_id, hashSecret(seat_secret));
+      if (!seat) {
+        throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
+      }
+      if (seat.released_at !== null) {
+        throw new LedgerError(ERROR_CODES.SEAT_EXPIRED, `seat "${seat.seat_id}" is no longer active`);
+      }
+      if (seat.role === 'leader') {
+        return { seat: sanitizeSeatRow(seat) };
+      }
+      const nextTtl = ttl_sec !== undefined ? ttl_sec : seat.ttl_sec;
+      if (!Number.isInteger(nextTtl) || nextTtl < 10 || nextTtl > ledger.max_ttl_sec) {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_TTL,
+          `worker ttl_sec must be an integer between 10 and ${ledger.max_ttl_sec}`
+        );
+      }
+      const nextExpires = this._nowIso(nextTtl * 1000);
+      this.db
+        .prepare('UPDATE ledger_seat SET ttl_sec = ?, expires_at = ? WHERE seat_id = ?')
+        .run(nextTtl, nextExpires, seat.seat_id);
+
+      return {
+        seat: sanitizeSeatRow(
+          this.db.prepare('SELECT * FROM ledger_seat WHERE seat_id = ?').get(seat.seat_id)
+        ),
+        unread_messages: this._countUnreadMessagesInTx(ledger_id, seat.node_id),
+      };
+    });
+  }
+
+  releaseSeat({ ledger_id, seat_secret = undefined, target_node_id = undefined, force_actor = undefined }) {
+    return this._withWriteTx(() => {
+      this._getLedgerOrThrow(ledger_id);
+      const nowStr = this._nowIso();
+      this._expireStaleSeatsInTx(ledger_id, nowStr);
+
+      let targetSeat = null;
+      let releasedBy = null;
+
+      if (force_actor) {
+        validateActor(force_actor);
+        if (force_actor.type !== 'user' && force_actor.type !== 'system') {
+          throw new LedgerError(
+            ERROR_CODES.PERMISSION_DENIED,
+            'force_actor must be of type "user" or "system"'
+          );
+        }
+        if (!target_node_id) {
+          throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'target_node_id is required with force_actor');
+        }
+        targetSeat = this.db
+          .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+          .get(ledger_id, target_node_id);
+        if (!targetSeat) {
+          throw new LedgerError(ERROR_CODES.INVALID_INPUT, `no active seat for node "${target_node_id}"`);
+        }
+        releasedBy = `${force_actor.type}:${force_actor.id}`;
+      } else {
+        if (typeof seat_secret !== 'string' || !seat_secret.trim()) {
+          throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'seat_secret is required');
+        }
+        const callerSeat = this.db
+          .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
+          .get(ledger_id, hashSecret(seat_secret));
+        if (!callerSeat) {
+          throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
+        }
+        if (callerSeat.released_at !== null) {
+          throw new LedgerError(ERROR_CODES.SEAT_EXPIRED, `seat "${callerSeat.seat_id}" is already released`);
+        }
+
+        if (!target_node_id || target_node_id === callerSeat.node_id) {
+          targetSeat = callerSeat;
+          releasedBy = `self:${callerSeat.node_id}`;
+        } else {
+          if (callerSeat.role !== 'leader') {
+            throw new LedgerError(
+              ERROR_CODES.PERMISSION_DENIED,
+              'only the active leader seat can release another node seat'
+            );
+          }
+          targetSeat = this.db
+            .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+            .get(ledger_id, target_node_id);
+          if (!targetSeat) {
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, `no active seat for node "${target_node_id}"`);
+          }
+          releasedBy = `leader:${callerSeat.node_id}`;
+        }
+      }
+
+      this.db
+        .prepare('UPDATE ledger_seat SET released_at = ?, released_by = ? WHERE seat_id = ?')
+        .run(nowStr, releasedBy, targetSeat.seat_id);
+
+      return {
+        seat: sanitizeSeatRow(
+          this.db.prepare('SELECT * FROM ledger_seat WHERE seat_id = ?').get(targetSeat.seat_id)
+        ),
+      };
+    });
+  }
+
+  listSeats(ledgerId, { include_released = false } = {}) {
+    return this._withWriteTx(() => {
+      this._getLedgerOrThrow(ledgerId);
+      this._expireStaleSeatsInTx(ledgerId, this._nowIso());
+      const sql = include_released
+        ? 'SELECT * FROM ledger_seat WHERE ledger_id = ? ORDER BY claimed_at ASC'
+        : 'SELECT * FROM ledger_seat WHERE ledger_id = ? AND released_at IS NULL ORDER BY claimed_at ASC';
+      return this.db.prepare(sql).all(ledgerId).map(sanitizeSeatRow);
+    });
+  }
+
+  // --- Room Mailbox (ledger_message + ledger_message_ack) ---
+
+  sendMessage({
+    ledger_id,
+    actor = undefined,
+    seat_secret = undefined,
+    to_node_id,
+    kind = 'info',
+    body,
+    item_id = null,
+    correlation_id = null,
+  }) {
+    if (typeof to_node_id !== 'string' || !to_node_id.trim()) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'to_node_id is required (node_id or "*")');
+    }
+    if (!MESSAGE_KINDS.has(kind)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, `invalid message kind: ${kind}`);
+    }
+    if (typeof body !== 'string' || body.length === 0) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'message body must be a non-empty string');
+    }
+    if (Buffer.byteLength(body, 'utf8') > MAX_MESSAGE_BYTES) {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `message body exceeds ${MAX_MESSAGE_BYTES} bytes`
+      );
+    }
+
+    return this._withWriteTx(() => {
+      const ledger = this._getLedgerOrThrow(ledger_id);
+      if (ledger.status === 'closed') {
+        throw new LedgerError(ERROR_CODES.LEDGER_CLOSED, `ledger "${ledger_id}" is closed`);
+      }
+      const nowStr = this._nowIso();
+      const effectiveActor = this._resolveActorWithSeatInTx(ledger_id, actor, seat_secret, nowStr);
+
+      if (to_node_id === '*' && effectiveActor.type === 'node' && ledger.room_mode === 'orchestrator') {
+        const grant = this._getGrant(ledger_id, effectiveActor.id);
+        if (!grant || !grant.can_add_item) {
+          throw new LedgerError(
+            ERROR_CODES.PERMISSION_DENIED,
+            'only the leader (or a node with can_add_item) may broadcast in orchestrator mode'
+          );
+        }
+      }
+
+      if (item_id !== null) {
+        const item = this.db
+          .prepare('SELECT item_id FROM ledger_item WHERE ledger_id = ? AND item_id = ?')
+          .get(ledger_id, item_id);
+        if (!item) {
+          throw new LedgerError(ERROR_CODES.ITEM_NOT_FOUND, `item_id not found: ${item_id}`);
+        }
+      }
+
+      if (to_node_id !== '*') {
+        const unreadBytesRow = this.db
+          .prepare(
+            `SELECT COALESCE(SUM(LENGTH(CAST(m.body AS BLOB))), 0) AS total_bytes
+               FROM ledger_message m
+               LEFT JOIN ledger_message_ack a
+                 ON a.message_id = m.message_id AND a.node_id = ?
+              WHERE m.ledger_id = ?
+                AND m.to_node_id = ?
+                AND a.message_id IS NULL`
+          )
+          .get(to_node_id, ledger_id, to_node_id);
+        const currentBytes = unreadBytesRow ? unreadBytesRow.total_bytes : 0;
+        if (currentBytes + Buffer.byteLength(body, 'utf8') > MAX_INBOX_UNREAD_BYTES) {
+          throw new LedgerError(
+            ERROR_CODES.INBOX_FULL,
+            `recipient "${to_node_id}" exceeded ${MAX_INBOX_UNREAD_BYTES} unread bytes`
+          );
+        }
+      }
+
+      const nextMsgSeq = (ledger.last_msg_seq || 0) + 1;
+      const messageId = generateUlid('lm_');
+
+      this.db
+        .prepare(
+          `INSERT INTO ledger_message
+             (message_id, ledger_id, seq, from_type, from_id, to_node_id, kind, item_id, correlation_id, body, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          messageId,
+          ledger_id,
+          nextMsgSeq,
+          effectiveActor.type,
+          effectiveActor.id,
+          to_node_id,
+          kind,
+          item_id,
+          correlation_id,
+          body,
+          nowStr
+        );
+
+      this.db
+        .prepare('UPDATE ledger SET last_msg_seq = ? WHERE ledger_id = ?')
+        .run(nextMsgSeq, ledger_id);
+
+      const message = this.db
+        .prepare('SELECT * FROM ledger_message WHERE message_id = ?')
+        .get(messageId);
+      return { message };
+    });
+  }
+
+  readInbox({
+    ledger_id,
+    node_id = undefined,
+    seat_secret = undefined,
+    since_seq = 0,
+    include_acked = false,
+    limit = 50,
+  }) {
+    const ledger = this._getLedgerOrThrow(ledger_id);
+    let targetNodeId = node_id;
+
+    if (!targetNodeId && seat_secret) {
+      const seat = this.db
+        .prepare('SELECT node_id FROM ledger_seat WHERE ledger_id = ? AND secret_hash = ?')
+        .get(ledger_id, hashSecret(seat_secret));
+      if (!seat) {
+        throw new LedgerError(ERROR_CODES.INVALID_SEAT_SECRET, 'invalid seat_secret');
+      }
+      targetNodeId = seat.node_id;
+    }
+    if (typeof targetNodeId !== 'string' || !targetNodeId.trim()) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'node_id or seat_secret is required');
+    }
+    if (!Number.isInteger(since_seq) || since_seq < 0) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'since_seq must be a non-negative integer');
+    }
+
+    const cappedLimit = Math.min(Math.max(1, Number(limit) || 50), 500);
+    const rows = include_acked
+      ? this.db
+          .prepare(
+            `SELECT m.*, a.acked_at
+               FROM ledger_message m
+               LEFT JOIN ledger_message_ack a
+                 ON a.message_id = m.message_id AND a.node_id = ?
+              WHERE m.ledger_id = ?
+                AND (m.to_node_id = ? OR m.to_node_id = '*')
+                AND NOT (m.from_type = 'node' AND m.from_id = ?)
+                AND m.seq > ?
+              ORDER BY m.seq ASC
+              LIMIT ?`
+          )
+          .all(targetNodeId, ledger_id, targetNodeId, targetNodeId, since_seq, cappedLimit)
+      : this.db
+          .prepare(
+            `SELECT m.*, NULL AS acked_at
+               FROM ledger_message m
+               LEFT JOIN ledger_message_ack a
+                 ON a.message_id = m.message_id AND a.node_id = ?
+              WHERE m.ledger_id = ?
+                AND (m.to_node_id = ? OR m.to_node_id = '*')
+                AND NOT (m.from_type = 'node' AND m.from_id = ?)
+                AND m.seq > ?
+                AND a.message_id IS NULL
+              ORDER BY m.seq ASC
+              LIMIT ?`
+          )
+          .all(targetNodeId, ledger_id, targetNodeId, targetNodeId, since_seq, cappedLimit);
+
+    const lastSeq = rows.length > 0 ? rows[rows.length - 1].seq : Math.max(since_seq, ledger.last_msg_seq || 0);
+    const unreadCount = this._countUnreadMessagesInTx(ledger_id, targetNodeId);
+
+    return {
+      node_id: targetNodeId,
+      messages: rows,
+      last_seq: lastSeq,
+      unread_count: unreadCount,
+    };
+  }
+
+  ackMessages({ ledger_id, actor = undefined, seat_secret = undefined, message_ids }) {
+    if (!Array.isArray(message_ids) || message_ids.length === 0) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'message_ids must be a non-empty array');
+    }
+    return this._withWriteTx(() => {
+      this._getLedgerOrThrow(ledger_id);
+      const nowStr = this._nowIso();
+      const effectiveActor = this._resolveActorWithSeatInTx(ledger_id, actor, seat_secret, nowStr);
+
+      const checkMsg = this.db.prepare(
+        'SELECT message_id FROM ledger_message WHERE ledger_id = ? AND message_id = ?'
+      );
+      const insertAck = this.db.prepare(
+        `INSERT OR IGNORE INTO ledger_message_ack (ledger_id, message_id, node_id, acked_at)
+         VALUES (?, ?, ?, ?)`
+      );
+
+      let acked = 0;
+      for (const mid of message_ids) {
+        if (!checkMsg.get(ledger_id, mid)) {
+          throw new LedgerError(ERROR_CODES.INVALID_INPUT, `message_id not found: ${mid}`);
+        }
+        const info = insertAck.run(ledger_id, mid, effectiveActor.id, nowStr);
+        acked += info.changes;
+      }
+
+      return {
+        acked,
+        unread_messages: this._countUnreadMessagesInTx(ledger_id, effectiveActor.id),
+      };
     });
   }
 
@@ -326,7 +963,8 @@ class LedgerStore {
 
   ledgerAddColumn({
     ledger_id,
-    actor,
+    actor = undefined,
+    seat_secret = undefined,
     idempotency_key,
     attempt = 1,
     key,
@@ -350,15 +988,17 @@ class LedgerStore {
     return this._executeIdempotentWrite({
       ledgerId: ledger_id,
       actor,
+      seatSecret: seat_secret,
       idempotencyKey: idempotency_key,
       attempt,
       op: 'ledger_add_column',
       requestPayload,
-      execute: ({ ledger, requestId, timestamp }) => {
-        if (actor.type === 'node') {
-          const grant = this._getGrant(ledger_id, actor.id);
+      execute: ({ ledger, requestId, timestamp, actor: effActor }) => {
+        const caller = effActor;
+        if (caller.type === 'node') {
+          const grant = this._getGrant(ledger_id, caller.id);
           if (!grant || !grant.can_add_column) {
-            throw new LedgerError(ERROR_CODES.PERMISSION_DENIED, `node "${actor.id}" lacks can_add_column`);
+            throw new LedgerError(ERROR_CODES.PERMISSION_DENIED, `node "${caller.id}" lacks can_add_column`);
           }
         }
 
@@ -427,8 +1067,8 @@ class LedgerStore {
           write_policy,
           required_for_done: reqDone,
           position,
-          created_by_type: actor.type,
-          created_by_id: actor.id,
+          created_by_type: caller.type,
+          created_by_id: caller.id,
           created_at: timestamp,
           deprecated_at: null,
         };
@@ -465,8 +1105,8 @@ class LedgerStore {
                 write_policy,
                 reqDone ? 1 : 0,
                 position,
-                actor.type,
-                actor.id,
+                caller.type,
+                caller.id,
                 timestamp
               );
 
@@ -483,8 +1123,8 @@ class LedgerStore {
                 columnId,
                 requestId,
                 JSON.stringify(eventPayload),
-                actor.type,
-                actor.id,
+                caller.type,
+                caller.id,
                 attempt,
                 timestamp
               );
@@ -502,7 +1142,8 @@ class LedgerStore {
 
   ledgerUpdateColumn({
     ledger_id,
-    actor,
+    actor = undefined,
+    seat_secret = undefined,
     idempotency_key,
     attempt = 1,
     column_id = undefined,
@@ -517,11 +1158,13 @@ class LedgerStore {
     return this._executeIdempotentWrite({
       ledgerId: ledger_id,
       actor,
+      seatSecret: seat_secret,
       idempotencyKey: idempotency_key,
       attempt,
       op: 'ledger_update_column',
       requestPayload,
-      execute: ({ ledger, requestId, timestamp }) => {
+      execute: ({ ledger, requestId, timestamp, actor: effActor }) => {
+        const actor = effActor;
         const col = column_id
           ? this.db
               .prepare('SELECT * FROM ledger_column WHERE ledger_id = ? AND column_id = ?')
@@ -662,7 +1305,8 @@ class LedgerStore {
 
   ledgerAddItems({
     ledger_id,
-    actor,
+    actor = undefined,
+    seat_secret = undefined,
     idempotency_key,
     attempt = 1,
     items,
@@ -673,11 +1317,13 @@ class LedgerStore {
     return this._executeIdempotentWrite({
       ledgerId: ledger_id,
       actor,
+      seatSecret: seat_secret,
       idempotencyKey: idempotency_key,
       attempt,
       op: 'ledger_add_items',
       requestPayload,
-      execute: ({ ledger, requestId, timestamp }) => {
+      execute: ({ ledger, requestId, timestamp, actor: effActor }) => {
+        const actor = effActor;
         if (actor.type === 'node') {
           const grant = this._getGrant(ledger_id, actor.id);
           if (!grant || !grant.can_add_item) {
@@ -773,6 +1419,10 @@ class LedgerStore {
           if (itemCodes.has(code)) {
             throw new LedgerError(ERROR_CODES.INVALID_INPUT, `duplicate item code "${code}"`);
           }
+          const blockedBy = this._validateBlockedBy(raw.blocked_by, itemCodes, code);
+          if (status === 'doing' || status === 'done' || status === 'concern') {
+            this._assertDependenciesDoneInTx(ledger_id, blockedBy);
+          }
           itemCodes.add(code);
 
           const position = typeof raw.position === 'number' ? raw.position : (nextPos += 1000);
@@ -788,6 +1438,7 @@ class LedgerStore {
             description,
             assignee_node_id: raw.assignee_node_id ?? null,
             status,
+            blocked_by: blockedBy,
             refs: finalRefs,
             latest_note: note,
             latest_note_by_type: note !== null ? actor.type : null,
@@ -812,6 +1463,7 @@ class LedgerStore {
             description,
             assignee_node_id: itemRecord.assignee_node_id,
             status,
+            blocked_by: blockedBy,
             refs: finalRefs,
             ext: finalExt,
           };
@@ -828,11 +1480,11 @@ class LedgerStore {
             const insertItem = this.db.prepare(
               `INSERT INTO ledger_item (
                  item_id, ledger_id, code, parent_id, position, title, description,
-                 assignee_node_id, status, refs, latest_note, latest_note_by_type,
+                 assignee_node_id, status, blocked_by, refs, latest_note, latest_note_by_type,
                  latest_note_by_id, latest_note_at, ext, version,
                  created_by_type, created_by_id, created_at,
                  updated_by_type, updated_by_id, updated_at, archived_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
             );
             const insertEvent = this.db.prepare(
               `INSERT INTO ledger_event
@@ -851,6 +1503,7 @@ class LedgerStore {
                 itemRecord.description,
                 itemRecord.assignee_node_id,
                 itemRecord.status,
+                JSON.stringify(itemRecord.blocked_by),
                 JSON.stringify(itemRecord.refs),
                 itemRecord.latest_note,
                 itemRecord.latest_note_by_type,
@@ -893,7 +1546,8 @@ class LedgerStore {
 
   ledgerUpdateItem({
     ledger_id,
-    actor,
+    actor = undefined,
+    seat_secret = undefined,
     idempotency_key,
     attempt = 1,
     item_id,
@@ -908,11 +1562,13 @@ class LedgerStore {
     return this._executeIdempotentWrite({
       ledgerId: ledger_id,
       actor,
+      seatSecret: seat_secret,
       idempotencyKey: idempotency_key,
       attempt,
       op: 'ledger_update_item',
       requestPayload,
-      execute: ({ ledger, requestId, timestamp }) => {
+      execute: ({ ledger, requestId, timestamp, actor: effActor }) => {
+        const actor = effActor;
         const rawItem = this.db
           .prepare('SELECT * FROM ledger_item WHERE ledger_id = ? AND item_id = ?')
           .get(ledger_id, item_id);
@@ -1122,12 +1778,12 @@ class LedgerStore {
           };
         }
 
-        // Helper for row-level update permission
-        const canUpdateRow = () => {
+        // Helper for row-level update permission (accepts optional effective assignee after atomic self-claim)
+        const canUpdateRow = (effectiveAssignee = item.assignee_node_id) => {
           if (actor.type !== 'node') return true;
           if (!grant) return false;
           if (grant.update_scope === 'all') return true;
-          if (grant.update_scope === 'assigned' && item.assignee_node_id === actor.id) return true;
+          if (grant.update_scope === 'assigned' && effectiveAssignee === actor.id) return true;
           return false;
         };
 
@@ -1230,16 +1886,24 @@ class LedgerStore {
         const nextState = { ...item, refs: { ...item.refs }, ext: { ...item.ext } };
         const eventPayload = {};
 
-        // Structural fields require can_add_item
+        // Structural fields require can_add_item, except atomic self-claim on unassigned items
         for (const field of STRUCTURAL_FIELDS) {
           if (Object.prototype.hasOwnProperty.call(set, field)) {
-            if (actor.type === 'node' && (!grant || !grant.can_add_item)) {
+            const val = set[field];
+            const isAtomicSelfClaim =
+              field === 'assignee_node_id' &&
+              actor.type === 'node' &&
+              item.assignee_node_id === null &&
+              val === actor.id &&
+              grant &&
+              (grant.update_scope === 'assigned' || grant.update_scope === 'all');
+
+            if (actor.type === 'node' && !isAtomicSelfClaim && (!grant || !grant.can_add_item)) {
               throw new LedgerError(
                 ERROR_CODES.PERMISSION_DENIED,
                 `updating "${field}" requires can_add_item`
               );
             }
-            const val = set[field];
             if (field === 'title' && (typeof val !== 'string' || val.length < 1 || val.length > 300)) {
               throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'title must be 1..300 characters');
             }
@@ -1259,6 +1923,15 @@ class LedgerStore {
               if (!p) {
                 throw new LedgerError(ERROR_CODES.ITEM_NOT_FOUND, `parent_id not found: ${val}`);
               }
+            }
+            if (field === 'blocked_by') {
+              const normalizedDeps = this._validateBlockedBy(val, itemCodes, item.code);
+              nextState.blocked_by = normalizedDeps;
+              eventPayload.blocked_by = normalizedDeps;
+              continue;
+            }
+            if (isAtomicSelfClaim) {
+              this._assertDependenciesDoneInTx(ledger_id, nextState.blocked_by);
             }
             nextState[field] = val;
             eventPayload[field] = val;
@@ -1283,7 +1956,7 @@ class LedgerStore {
                   `column "${k}" is owner-only`
                 );
               }
-            } else if (!canUpdateRow()) {
+            } else if (!canUpdateRow(nextState.assignee_node_id)) {
               throw new LedgerError(
                 ERROR_CODES.PERMISSION_DENIED,
                 `actor "${actor.id}" lacks row update permission for column "${k}"`
@@ -1302,7 +1975,7 @@ class LedgerStore {
 
         // refs (requires row update permission; merges run_context only when set.refs is passed)
         if (Object.prototype.hasOwnProperty.call(set, 'refs')) {
-          if (!canUpdateRow()) {
+          if (!canUpdateRow(nextState.assignee_node_id)) {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
               `actor "${actor.id}" lacks row update permission for refs`
@@ -1316,13 +1989,16 @@ class LedgerStore {
 
         // status (requires row update permission, valid transition, required note, required_for_done)
         if (Object.prototype.hasOwnProperty.call(set, 'status')) {
-          if (!canUpdateRow()) {
+          if (!canUpdateRow(nextState.assignee_node_id)) {
             throw new LedgerError(
               ERROR_CODES.PERMISSION_DENIED,
               `actor "${actor.id}" lacks row update permission for status`
             );
           }
           validateStatusTransition(item.status, set.status, validatedNote);
+          if (set.status === 'doing' || set.status === 'done' || set.status === 'concern') {
+            this._assertDependenciesDoneInTx(ledger_id, nextState.blocked_by);
+          }
           if (set.status === 'done' || set.status === 'concern') {
             for (const col of columnsMap.values()) {
               if (col.deprecated_at === null && col.required_for_done === 1) {
@@ -1359,8 +2035,11 @@ class LedgerStore {
             : {}),
         };
 
+        const unreadMessages =
+          actor.type === 'node' ? this._countUnreadMessagesInTx(ledger_id, actor.id) : 0;
+
         return {
-          response: { item: updatedItem },
+          response: { item: updatedItem, ...(actor.type === 'node' ? { unread_messages: unreadMessages } : {}) },
           commitMutations: () => {
             this.db
               .prepare(
@@ -1371,6 +2050,7 @@ class LedgerStore {
                         description = ?,
                         assignee_node_id = ?,
                         status = ?,
+                        blocked_by = ?,
                         refs = ?,
                         ext = ?,
                         latest_note = ?,
@@ -1390,6 +2070,7 @@ class LedgerStore {
                 updatedItem.description,
                 updatedItem.assignee_node_id,
                 updatedItem.status,
+                JSON.stringify(updatedItem.blocked_by),
                 JSON.stringify(updatedItem.refs),
                 JSON.stringify(updatedItem.ext),
                 updatedItem.latest_note,
@@ -1457,6 +2138,7 @@ class LedgerStore {
           description: payload.description ?? '',
           assignee_node_id: payload.assignee_node_id ?? null,
           status: payload.status ?? 'todo',
+          blocked_by: payload.blocked_by ?? [],
           refs: payload.refs ?? {},
           latest_note: ev.note ?? null,
           latest_note_by_type: ev.note !== null ? ev.actor_type : null,

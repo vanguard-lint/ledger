@@ -20,6 +20,14 @@ const ERROR_CODES = Object.freeze({
   UNKNOWN_COLUMN: 'unknown_column',
   INVALID_EXT_VALUE: 'invalid_ext_value',
   INVALID_INPUT: 'invalid_input',
+  ROOM_FULL: 'room_full',
+  SEAT_ALREADY_TAKEN: 'seat_already_taken',
+  SEAT_ROLE_UNAVAILABLE: 'seat_role_unavailable',
+  INVALID_TTL: 'invalid_ttl',
+  INVALID_SEAT_SECRET: 'invalid_seat_secret',
+  SEAT_EXPIRED: 'seat_expired',
+  ITEM_BLOCKED_BY_DEPENDENCY: 'item_blocked_by_dependency',
+  INBOX_FULL: 'inbox_full',
 });
 
 class LedgerError extends Error {
@@ -47,7 +55,7 @@ const RESERVED_COLUMN_KEYS = new Set([
   'latest_note', 'latest_note_by_type', 'latest_note_by_id',
   'latest_note_at', 'refs', 'ext', 'version',
   'created_by_type', 'created_by_id', 'created_at',
-  'updated_by_type', 'updated_by_id', 'updated_at', 'archived_at',
+  'updated_by_type', 'updated_by_id', 'updated_at', 'archived_at', 'blocked_by',
 ]);
 
 const COLUMN_TYPES = new Set([
@@ -84,6 +92,10 @@ function hashRequest(op, payload) {
     .createHash('sha256')
     .update(`${op}:${canonicalize(payload)}`)
     .digest('hex');
+}
+
+function hashSecret(secret) {
+  return crypto.createHash('sha256').update(String(secret)).digest('hex');
 }
 
 function validateActor(actor) {
@@ -276,6 +288,7 @@ module.exports = {
   STATUS_TRANSITIONS,
   canonicalize,
   hashRequest,
+  hashSecret,
   validateActor,
   validateIdempotency,
   validateHttpUrl,

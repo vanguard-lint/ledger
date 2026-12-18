@@ -3,4 +3,6 @@
 
 const { runCli } = require('../lib/cli');
 
-process.exitCode = runCli(process.argv);
+Promise.resolve(runCli(process.argv)).then((code) => {
+  process.exitCode = code;
+});
