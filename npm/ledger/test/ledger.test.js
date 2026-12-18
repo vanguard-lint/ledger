@@ -2273,3 +2273,117 @@ test('36. CLI watch --until-items-done wakes on items_done and on ledger_closed'
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('37. CLI ledger skill prints bundled SKILL.md & principles offline and installs to .agents/skills and .claude/skills', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-skill-cli-'));
+  const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
+  try {
+    // --help advertises `ledger skill` for AI agents
+    const help = execFileSync(process.execPath, [binPath, '--help'], { encoding: 'utf8', cwd: tmpDir });
+    assert.ok(help.includes('For AI agents:'));
+    assert.ok(help.includes('ledger skill'));
+
+    // `ledger skill` prints SKILL.md without creating .ledger/ledger.db
+    const skillOut = execFileSync(process.execPath, [binPath, 'skill'], { encoding: 'utf8', cwd: tmpDir });
+    assert.ok(skillOut.includes('name: ledger'));
+    assert.equal(fs.existsSync(path.join(tmpDir, '.ledger')), false);
+
+    // `ledger skill --principles` prints adversarial-evolution.md
+    const prinOut = execFileSync(process.execPath, [binPath, 'skill', '--principles'], { encoding: 'utf8', cwd: tmpDir });
+    assert.ok(prinOut.includes('Principles of Adversarial Self-Evolution'));
+
+    // Create .claude dir so --agents auto mirrors into both .agents and .claude
+    fs.mkdirSync(path.join(tmpDir, '.claude'), { recursive: true });
+    const installed = JSON.parse(
+      execFileSync(process.execPath, [binPath, 'skill', 'install'], { encoding: 'utf8', cwd: tmpDir })
+    );
+    assert.equal(installed.ok, true);
+    assert.equal(installed.installed_dirs.length, 2);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.agents', 'skills', 'ledger', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.agents', 'skills', 'ledger', 'references', 'adversarial-evolution.md')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, '.claude', 'skills', 'ledger', 'SKILL.md')), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('38. skill update verifies SHA-256 fail-closed and follows migratedTo pointer', async () => {
+  const { installSkill, updateSkill, sha256Hex } = require('../lib/skill');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-skill-upd-'));
+  try {
+    await installSkill({ cwd: tmpDir, agents: 'agents', source: 'bundled' });
+
+    const newSkill = '---\nname: ledger\ndescription: Updated remote skill\n---\n# Updated\n';
+    const newPrin = '# Updated Principles\n';
+    const goodIndexUrl = 'https://new-host.example/.well-known/agent-skills/index.json';
+    const oldIndexUrl = 'https://old-host.example/.well-known/agent-skills/index.json';
+
+    const routes = {
+      [oldIndexUrl]: JSON.stringify({
+        schema: 'agent-skills-discovery/0.2.0',
+        migratedTo: goodIndexUrl,
+        skills: [],
+      }),
+      [goodIndexUrl]: JSON.stringify({
+        schema: 'agent-skills-discovery/0.2.0',
+        migratedTo: null,
+        skills: [
+          {
+            name: 'ledger',
+            url: 'https://new-host.example/SKILL.md',
+            digest: `sha256:${sha256Hex(newSkill)}`,
+            references: [
+              {
+                path: 'references/adversarial-evolution.md',
+                url: 'https://new-host.example/adversarial-evolution.md',
+                digest: `sha256:${sha256Hex(newPrin)}`,
+              },
+            ],
+          },
+        ],
+      }),
+      'https://new-host.example/SKILL.md': newSkill,
+      'https://new-host.example/adversarial-evolution.md': newPrin,
+      'https://bad-host.example/index.json': JSON.stringify({
+        skills: [
+          {
+            name: 'ledger',
+            url: 'https://new-host.example/SKILL.md',
+            digest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+          },
+        ],
+      }),
+    };
+
+    const mockFetch = async (url) => {
+      if (!Object.prototype.hasOwnProperty.call(routes, url)) {
+        return { ok: false, status: 404, text: async () => 'not found' };
+      }
+      return { ok: true, status: 200, text: async () => routes[url] };
+    };
+
+    // Tampered digest must fail closed
+    await assert.rejects(
+      () => updateSkill({ cwd: tmpDir, agents: 'agents', indexUrl: 'https://bad-host.example/index.json', fetchImpl: mockFetch }),
+      (err) => err.code === ERROR_CODES.INVALID_INPUT && /digest mismatch/i.test(err.message)
+    );
+
+    // Follow migratedTo and update cleanly
+    const res1 = await updateSkill({ cwd: tmpDir, agents: 'agents', indexUrl: oldIndexUrl, fetchImpl: mockFetch });
+    assert.equal(res1.updated, true);
+    assert.equal(res1.migrated, true);
+    assert.equal(res1.index_url, goodIndexUrl);
+    assert.equal(
+      fs.readFileSync(path.join(tmpDir, '.agents', 'skills', 'ledger', 'SKILL.md'), 'utf8'),
+      newSkill
+    );
+
+    // Second update uses persisted migrated source_index and reports up_to_date
+    const res2 = await updateSkill({ cwd: tmpDir, agents: 'agents', fetchImpl: mockFetch });
+    assert.equal(res2.updated, false);
+    assert.equal(res2.reason, 'up_to_date');
+    assert.equal(res2.index_url, goodIndexUrl);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,20 @@
+{
+  "schema": "agent-skills-discovery/0.2.0",
+  "repository": "https://github.com/vanguard-lint/ledger",
+  "migratedTo": null,
+  "skills": [
+    {
+      "name": "ledger",
+      "description": "Event-sourced SQLite work ledger for coordinating multi-agent workflows (orchestrator, team, council).",
+      "url": "https://raw.githubusercontent.com/vanguard-lint/ledger/main/skills/ledger/SKILL.md",
+      "digest": "sha256:9df1dbcb2ea4409faa8eca5c50be8b75d21b2f6931af687e4c3edcef62009c58",
+      "references": [
+        {
+          "path": "references/adversarial-evolution.md",
+          "url": "https://raw.githubusercontent.com/vanguard-lint/ledger/main/.vanguard/docs/principles/adversarial-evolution.md",
+          "digest": "sha256:b75f8417bf1913dc794676164a34e8159c96fe3ca3cd107a3fab2155af5b95be"
+        }
+      ]
+    }
+  ]
+}

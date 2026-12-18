@@ -35,7 +35,7 @@ This contract governs the Node.js implementation under `npm/ledger/`.
 
 All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit machine-readable JSON to stdout (except `--version` and `room export` without `--out`). JSON payload flags accept `--json <payload>` or `--file <path|->` (`-` reads stdin).
 
-The CLI exposes **6 canonical command groups** (`ledger <group> --help` prints group usage):
+The CLI exposes **7 canonical command groups** (`ledger <group> --help` prints group usage):
 
 | Group | Subcommands | Responsibility |
 | --- | --- | --- |
@@ -45,6 +45,7 @@ The CLI exposes **6 canonical command groups** (`ledger <group> --help` prints g
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit/deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acknowledgements |
 | `ledger watch` | *(top-level)* | Block until unread messages arrive, `--until-items-done <codes|*>` is met, the ledger closes, or `--timeout` expires |
+| `ledger skill` | `show`, `install`, `update` | Print bundled `SKILL.md` / principles offline, install to `.agents/skills/` (and `.claude/skills/`), or sync from the GitHub `.well-known/agent-skills/index.json` with SHA-256 verification and `migratedTo` support |
 
 Global flags: `--help` / `-h` prints the 6-group summary; `--version` / `-v` prints the package version and exits `0`. Legacy flat commands (`init`, `create`, `read`, `close-vote`, `close`, `replay`, `export`, `join`, `renew`, `release`, `seats`, `grant`, `add-items`, `update-item`, `add-column`, `update-column`, `send`, `inbox`, `ack`) remain supported as hidden backward-compatible aliases.
 

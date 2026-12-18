@@ -1,6 +1,6 @@
 {
   "name": "@vanguard-lint/ledger",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Event-sourced SQLite work ledger for multi-agent workflows",
   "main": "lib/index.js",
   "bin": {
@@ -9,10 +9,12 @@
   "files": [
     "README.md",
     "bin/ledger.js",
+    "bundled/**",
     "lib/**"
   ],
   "scripts": {
-    "test": "node --test test/ledger.test.js"
+    "test": "node --test test/ledger.test.js",
+    "sync-skills": "node scripts/sync-bundled.js"
   },
   "engines": {
     "node": ">=22.5"

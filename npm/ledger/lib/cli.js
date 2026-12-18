@@ -5,6 +5,7 @@ const path = require('node:path');
 const { version: PKG_VERSION } = require('../package.json');
 const { LedgerStore } = require('./store');
 const { ERROR_CODES, LedgerError } = require('./validation');
+const { printSkill, installSkill, updateSkill } = require('./skill');
 
 const GROUP_MAP = Object.freeze({
   room: Object.freeze({
@@ -95,6 +96,15 @@ const GROUP_HELP = Object.freeze({
     '  ledger watch --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--until-items-done <code1,code2|*>] [--until-closed] [--once] [--interval 500] [--timeout 300]',
     '',
   ],
+  skill: [
+    'ledger skill — self-describing agent skill and remote sync (GitHub index + SHA-256)',
+    '',
+    'Subcommands:',
+    '  skill [show] [--principles]                                              Print SKILL.md (or adversarial-evolution.md)',
+    '  skill install [--global] [--agents auto|all|agents|claude|gemini] [--source bundled|remote] [--index <url>]',
+    '  skill update  [--global] [--agents auto|all|agents|claude|gemini] [--index <url>]',
+    '',
+  ],
 });
 
 function parseFlags(tokens) {
@@ -132,6 +142,26 @@ function parseArgs(argv) {
     const flags = parseFlags(args.slice(1));
     if (flags.help) return { cmd: 'help', group: 'watch', flags };
     return { cmd: 'watch', group: 'watch', flags };
+  }
+  if (first === 'skill') {
+    const sub = args[1];
+    if (sub === '--help' || sub === '-h' || sub === 'help') {
+      return { cmd: 'help', group: 'skill', flags: {} };
+    }
+    if (!sub || sub.startsWith('-')) {
+      const flags = parseFlags(args.slice(1));
+      if (flags.help) return { cmd: 'help', group: 'skill', flags };
+      return { cmd: 'skill-show', group: 'skill', flags };
+    }
+    if (sub === 'show' || sub === 'install' || sub === 'update') {
+      const flags = parseFlags(args.slice(2));
+      if (flags.help) return { cmd: 'help', group: 'skill', flags };
+      return { cmd: `skill-${sub}`, group: 'skill', flags };
+    }
+    throw new LedgerError(
+      ERROR_CODES.INVALID_INPUT,
+      `unknown subcommand "${sub}" for "ledger skill" (expected: show, install, update)`
+    );
   }
   if (Object.prototype.hasOwnProperty.call(GROUP_MAP, first)) {
     const sub = args[1];
@@ -216,6 +246,12 @@ function printHelp(group = null) {
       '  col    add | update',
       '  msg    send | inbox | ack',
       '  watch  block until messages arrive, target items finish, or ledger closes',
+      '  skill  show | install | update (agent skill & multi-agent principles)',
+      '',
+      'For AI agents:',
+      '  ledger skill                Print full SKILL.md workflow and guardrails',
+      '  ledger skill --principles   Print autonomous multi-orchestrator protocol',
+      '  ledger skill install        Install into .agents/skills/ (--global for user scope)',
       '',
       'Global flags:',
       '  --help, -h     Show help',
@@ -283,6 +319,40 @@ async function runCli(argv = process.argv) {
   if (cmd === 'version') {
     process.stdout.write(`${PKG_VERSION}\n`);
     return 0;
+  }
+
+  if (cmd === 'skill-show' || cmd === 'skill-install' || cmd === 'skill-update') {
+    try {
+      if (cmd === 'skill-show') {
+        const res = printSkill({ principles: Boolean(flags.principles) });
+        process.stdout.write(res.content);
+        return 0;
+      }
+      if (cmd === 'skill-install') {
+        const res = await installSkill({
+          globalScope: Boolean(flags.global),
+          agents: flags.agents || 'auto',
+          source: flags.source || 'bundled',
+          indexUrl: flags.index,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      const res = await updateSkill({
+        globalScope: Boolean(flags.global),
+        agents: flags.agents || 'auto',
+        indexUrl: flags.index,
+      });
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+      return 0;
+    } catch (err) {
+      const out =
+        err instanceof LedgerError
+          ? err.toJSON()
+          : { error: 'internal_error', message: err.message };
+      process.stderr.write(`${JSON.stringify(out)}\n`);
+      return 1;
+    }
   }
 
   const dbPath = flags.db || '.ledger/ledger.db';
@@ -620,7 +690,7 @@ async function runCli(argv = process.argv) {
       default:
         throw new LedgerError(
           ERROR_CODES.INVALID_INPUT,
-          `unknown command: ${cmd} (run "ledger --help" for the 6 command groups)`
+          `unknown command: ${cmd} (run "ledger --help" or "ledger skill" for agent instructions)`
         );
     }
   } catch (err) {

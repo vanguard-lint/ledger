@@ -7,7 +7,7 @@ description: Event-sourced SQLite work ledger for coordinating multi-agent workf
 
 ## What it is
 
-Ledger replaces ad-hoc markdown task lists with a 10-table event-sourced SQLite store (`ledger`, `ledger_grant`, `ledger_seat`, `ledger_column`, `ledger_item`, `ledger_request`, `ledger_event`, `ledger_message`, `ledger_message_ack`, `ledger_close_vote`). Agents interact through **6 CLI command groups** (`room`, `seat`, `item`, `col`, `msg`, `watch`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
+Ledger replaces ad-hoc markdown task lists with a 10-table event-sourced SQLite store (`ledger`, `ledger_grant`, `ledger_seat`, `ledger_column`, `ledger_item`, `ledger_request`, `ledger_event`, `ledger_message`, `ledger_message_ack`, `ledger_close_vote`). Agents interact through **7 CLI command groups** (`room`, `seat`, `item`, `col`, `msg`, `watch`, `skill`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
 
 ## Roles and Room Modes
 
@@ -52,7 +52,7 @@ When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evide
 - Never read or mutate `.ledger/ledger.db` directly with ad-hoc SQLite scripts; use CLI commands (`ledger watch --until-items-done` replaces custom polling scripts).
 - Never coerce or fabricate evidence `refs`; pass only real file paths, line numbers, or `http://`/`https://` URLs.
 
-## Quick reference (6 groups)
+## Quick reference (7 groups)
 
 ```sh
 # 1. room — lifecycle, snapshots, voting, export
@@ -87,4 +87,9 @@ ledger msg ack --ledger <id> --secret <lsec_...> --ids <lm_1,lm_2>
 
 # 6. watch — wake on new messages, items done, or ledger closed
 ledger watch --ledger <id> --secret <lsec_...> --since-seq 0 --until-items-done '*' --once --timeout 300
+
+# 7. skill — print, install, or sync agent skill from GitHub
+ledger skill [--principles]
+ledger skill install [--global] [--agents auto|all|agents|claude|gemini]
+ledger skill update [--global]
 ```

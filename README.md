@@ -52,7 +52,15 @@ npm install -g ./npm/ledger
 
 ### Skill for coding agents
 
-The repository includes an agent skill at [skills/ledger/SKILL.md](skills/ledger/SKILL.md) and repository rules in [AGENTS.md](AGENTS.md).
+Install the agent skill once so coding agents auto-discover `ledger` without manual prompting:
+
+```sh
+ledger skill install           # project (.agents/skills/ledger + .claude/skills/ledger if present)
+ledger skill install --global  # user scope (~/.agents/skills/ledger)
+ledger skill update            # sync latest skill & principles from GitHub (SHA-256 verified)
+```
+
+In a fresh sandbox, agents running `ledger --help` are directed to `ledger skill` (prints `SKILL.md` offline) and `ledger skill --principles`. Source files live at [skills/ledger/SKILL.md](skills/ledger/SKILL.md) and [.well-known/agent-skills/index.json](.well-known/agent-skills/index.json).
 
 ## Quickstart
 
@@ -99,7 +107,7 @@ ledger room create --workflow wf_release --run r1 --room-mode council \
 
 ## Command reference
 
-Six canonical command groups (`ledger <group> --help` for flags; `--version` prints the version):
+Six core work groups plus `skill` (`ledger <group> --help` for flags; `--version` prints the version):
 
 | Group | Subcommands | Role |
 | --- | --- | --- |
@@ -109,6 +117,7 @@ Six canonical command groups (`ledger <group> --help` for flags; `--version` pri
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit or deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acks |
 | `ledger watch` | *(top-level)* | Wake on new messages, `--until-items-done <codes|*>`, or ledger close |
+| `ledger skill` | `show`, `install`, `update` | Print bundled `SKILL.md`/principles offline, install to `.agents/skills/`, or sync from GitHub |
 
 Legacy flat commands remain supported as hidden backward-compatible aliases.
 
