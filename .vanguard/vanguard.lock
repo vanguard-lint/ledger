@@ -2,11 +2,11 @@
   "version": 1,
   "docs": {
     "adversarial-evolution": {
-      "anchor": "ded73507adc5ad75ae4771c9bf59c00eed64b948",
-      "observed_at": "2026-12-18T09:17:29Z",
+      "anchor": "5c8827640f34b4343e06fb32c2578c008ac0b6f0",
+      "observed_at": "2026-12-18T09:52:25Z",
       "scope_tree_hash": "sha256v2:cbfbe613eaa0b8581425fb3a29ff19db53ce307b401a6cda32633655988bdfc4",
       "scope_file_count": 1,
-      "content_hash": "sha256:16109444bda510c8267a4a00e3c3e970fee3c1c698f60d49a1b6c1f00d1cb70d"
+      "content_hash": "sha256:20fb4051dc6b433f1925b5d333edea90d90c7fee81f3d2fefbf2277eca923ded"
     },
     "engine": {
       "anchor": "a536139e5810860929406bbe7e2ac2cc4b5ea8f2",
