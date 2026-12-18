@@ -54,80 +54,52 @@ The repository includes an agent skill at [skills/ledger/SKILL.md](skills/ledger
 
 ## Quickstart
 
-Every command accepts `--db <path>` (default `.ledger/ledger.db`) and outputs JSON.
+Commands default to `--db .ledger/ledger.db` and print JSON (except `export` without `--out`).
 
-**1. Initialize the database and open a ledger**
+**1. Open a ledger and grant nodes**
 
 ```sh
-ledger init --db .ledger/ledger.db
-ledger create --db .ledger/ledger.db --workflow wf_release --run run_01 --name main
+ledger init
+ledger create --workflow wf_release --run run_01
+ledger grant --ledger <id> --node planner --can-add-item --update-scope all --can-add-column
+ledger grant --ledger <id> --node worker-1 --update-scope assigned
 ```
 
-`create` prints the new `ledger_id` (prefix `lg_`) with `status: "open"`.
-
-**2. Seed node permissions**
+**2. Add items and update with optimistic locking**
 
 ```sh
-ledger grant --db .ledger/ledger.db --ledger <ledger_id> --node planner --can-add-item --update-scope all --can-add-column
-ledger grant --db .ledger/ledger.db --ledger <ledger_id> --node worker-1 --update-scope assigned
-```
-
-**3. Declare a typed custom column**
-
-```sh
-ledger add-column --db .ledger/ledger.db \
-  --ledger <ledger_id> --actor node:planner --key col-1 \
-  --json '{"key":"pr_url","label":"Pull Request","type":"url","description":"Link to the pull request","required_for_done":true}'
-```
-
-**4. Add work items in one atomic batch**
-
-```sh
-ledger add-items --db .ledger/ledger.db \
-  --ledger <ledger_id> --actor node:planner --key batch-1 \
+ledger add-items --ledger <id> --actor node:planner --key b1 \
   --json '[{"title":"Verify SQLite triggers","assignee_node_id":"worker-1"}]'
-```
 
-**5. Transition status with optimistic locking and evidence**
-
-```sh
-ledger update-item --db .ledger/ledger.db \
-  --ledger <ledger_id> --actor node:worker-1 --key step-1 \
-  --item <item_id> \
+ledger update-item --ledger <id> --actor node:worker-1 --key s1 --item <item_id> \
   --json '{"expected_version":1,"set":{"status":"doing"}}'
-
-ledger update-item --db .ledger/ledger.db \
-  --ledger <ledger_id> --actor node:worker-1 --key step-2 \
-  --item <item_id> \
-  --json '{"expected_version":2,"set":{"status":"done","ext":{"pr_url":"https://example.com/pr/12"}},"note":"All 14 trigger tests pass"}'
 ```
 
-**6. Read state, verify replay, and export for humans**
+**3. Verify replay and export for humans**
 
 ```sh
-ledger read --db .ledger/ledger.db --ledger <ledger_id>
-ledger replay --db .ledger/ledger.db --ledger <ledger_id>
-ledger export --db .ledger/ledger.db --ledger <ledger_id> --format markdown --out ledger.md
-ledger export --db .ledger/ledger.db --ledger <ledger_id> --format csv --out ledger.csv
+ledger replay --ledger <id>
+ledger export --ledger <id> --format markdown --out ledger.md
+ledger export --ledger <id> --format csv --out ledger.csv
 ```
 
-`replay` reconstructs every item from `ledger_event` and exits `0` only when the replayed state matches `ledger_item` field for field. `export` renders a read-only Markdown table or RFC 4180 CSV to stdout or `--out <path>`.
+`replay` exits `0` only when replaying `ledger_event` matches `ledger_item` field for field.
 
 ## Command reference
 
 | Command | Role |
 | --- | --- |
-| `ledger init` | Create the SQLite database and apply the 6-table schema and triggers |
-| `ledger create` | Open a new ledger scoped to a workflow run |
-| `ledger grant` | Seed per-node write permissions in `ledger_grant` |
-| `ledger read` | Read ledger metadata, columns, active or archived items, and events |
-| `ledger add-items` | Atomically add 1..N work items under one idempotent request |
-| `ledger update-item` | Update fields, `ext`, `refs`, archive state, or append a note |
-| `ledger add-column` | Declare a typed custom column (max 20 active per ledger) |
-| `ledger update-column` | Update label, description, append enum options, or deprecate |
-| `ledger close` | Close an open ledger (blocks new writes; replays existing retries) |
-| `ledger replay` | Verify that replaying `ledger_event` matches `ledger_item` |
-| `ledger export` | Export ledger state as human-readable `markdown` or RFC 4180 `csv` |
+| `ledger init` | Create the SQLite database and apply schema triggers |
+| `ledger create` | Open a new ledger for a workflow run |
+| `ledger grant` | Seed per-node permissions in `ledger_grant` |
+| `ledger read` | Read metadata, columns, items, and optional events |
+| `ledger add-items` | Batch-add items in one idempotent request |
+| `ledger update-item` | Update fields, `ext`, `refs`, archive state, or note |
+| `ledger add-column` | Declare a typed custom column (max 20 active) |
+| `ledger update-column` | Edit label/description, append options, or deprecate |
+| `ledger close` | Close a ledger (blocks new writes; replays retries) |
+| `ledger replay` | Verify `ledger_event` replay equals `ledger_item` |
+| `ledger export` | Export ledger as `markdown` or RFC 4180 `csv` |
 
 ## Programmatic API
 
