@@ -33,30 +33,20 @@ This contract governs the Node.js implementation under `npm/ledger/`.
 
 ## CLI Contract (`npm/ledger/bin/ledger.js`)
 
-All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit machine-readable JSON to stdout.
+All CLI commands accept `--db <path>` (default `.ledger/ledger.db`) and emit machine-readable JSON to stdout (except `--version` and `room export` without `--out`). JSON payload flags accept `--json <payload>` or `--file <path|->` (`-` reads stdin).
 
-| Command | Role |
-| --- | --- |
-| `ledger init` | Create or open the SQLite database and apply schema DDL |
-| `ledger create` | Create a new open ledger (`--room-mode orchestrator|team|council`, `--roles`, `--close-quorum`, `--columns-json`) |
-| `ledger grant` | Set a node's permission row in `ledger_grant` |
-| `ledger join` | Claim a room seat (`leader`, `planner`, `auditor`, `steward`, or `worker`) and print `seat_secret` |
-| `ledger renew` | Extend an active worker seat's TTL lease |
-| `ledger release` | Release own seat, release a worker seat as leader/steward, or force-release as host |
-| `ledger seats` | List active (or all) seats in a ledger without exposing secrets |
-| `ledger close-vote` | Cast an append-only `approve` or `veto` vote for `council` close quorum |
-| `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) to a node or `*` |
-| `ledger inbox` | Read unread or historical messages for a node after `--since-seq` |
-| `ledger ack` | Mark message IDs as acknowledged for the calling node |
-| `ledger watch` | Block until a new message arrives for a node (or `--timeout`), then print JSON and exit |
-| `ledger read` | Execute `ledger_read` and print JSON state |
-| `ledger add-items` | Execute `ledger_add_items` from JSON input |
-| `ledger update-item` | Execute `ledger_update_item` |
-| `ledger add-column` | Execute `ledger_add_column` |
-| `ledger update-column` | Execute `ledger_update_column` |
-| `ledger close` | Close an open ledger (leader, host, or team peer when all active items are `done`) |
-| `ledger replay` | Replay `ledger_event` and verify equality against `ledger_item` |
-| `ledger export` | Export ledger state to `markdown` or `csv` (stdout or `--out <path>`) |
+The CLI exposes **6 canonical command groups** (`ledger <group> --help` prints group usage):
+
+| Group | Subcommands | Responsibility |
+| --- | --- | --- |
+| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Lifecycle, snapshots, close-quorum voting, replay verification, and Markdown/CSV export |
+| `ledger seat` | `join`, `renew`, `release`, `list`, `grant` | Seat leases, TTL renewal, release, roster listing, and per-node grants |
+| `ledger item` | `add`, `update` | Batch-add items and update fields, `ext`, `refs`, archive state, or notes |
+| `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit/deprecate them |
+| `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acknowledgements |
+| `ledger watch` | *(top-level)* | Block until unread messages arrive, `--until-items-done <codes|*>` is met, the ledger closes, or `--timeout` expires |
+
+Global flags: `--help` / `-h` prints the 6-group summary; `--version` / `-v` prints the package version and exits `0`. Legacy flat commands (`init`, `create`, `read`, `close-vote`, `close`, `replay`, `export`, `join`, `renew`, `release`, `seats`, `grant`, `add-items`, `update-item`, `add-column`, `update-column`, `send`, `inbox`, `ack`) remain supported as hidden backward-compatible aliases.
 
 ## Exit Codes
 

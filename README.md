@@ -56,71 +56,61 @@ The repository includes an agent skill at [skills/ledger/SKILL.md](skills/ledger
 
 ## Quickstart
 
-Commands default to `--db .ledger/ledger.db` and print JSON (except `export` without `--out`).
+Commands default to `--db .ledger/ledger.db` and print JSON (except `--version` and `room export` without `--out`).
 
 **1. Open a ledger and grant nodes**
 
 ```sh
-ledger init
-ledger create --workflow wf_release --run run_01
-ledger grant --ledger <id> --node planner --can-add-item --update-scope all --can-add-column
-ledger grant --ledger <id> --node worker-1 --update-scope assigned
+ledger room init
+ledger room create --workflow wf_release --run run_01
+ledger seat grant --ledger <id> --node planner --can-add-item --update-scope all --can-add-column
+ledger seat grant --ledger <id> --node worker-1 --update-scope assigned
 ```
 
 **2. Add items and update with optimistic locking**
 
 ```sh
-ledger add-items --ledger <id> --actor node:planner --key b1 \
+ledger item add --ledger <id> --actor node:planner --key b1 \
   --json '[{"title":"Verify SQLite triggers","assignee_node_id":"worker-1"}]'
 
-ledger update-item --ledger <id> --actor node:worker-1 --key s1 --item <item_id> \
+ledger item update --ledger <id> --actor node:worker-1 --key s1 --item <item_id> \
   --json '{"expected_version":1,"set":{"status":"doing"}}'
 ```
 
 **3. Verify replay and export for humans**
 
 ```sh
-ledger replay --ledger <id>
-ledger export --ledger <id> --format markdown --out ledger.md
-ledger export --ledger <id> --format csv --out ledger.csv
+ledger room replay --ledger <id>
+ledger room export --ledger <id> --format markdown --out ledger.md
+ledger room export --ledger <id> --format csv --out ledger.csv
 ```
 
-`replay` exits `0` only when replaying `ledger_event` matches `ledger_item` field for field.
+`room replay` exits `0` only when replaying `ledger_event` matches `ledger_item` field for field.
 
 ### Separation of powers (`council` mode)
 
 Use `--room-mode council` when no single agent should both plan and self-approve. It defaults to `planner`, `auditor`, `steward`, and `worker` with `close_quorum: ["planner","auditor"]`, or accepts custom capability-based roles via `--roles` (see [skills/ledger/SKILL.md](skills/ledger/SKILL.md)):
 
 ```sh
-ledger create --workflow wf_release --run r1 --room-mode council \
+ledger room create --workflow wf_release --run r1 --room-mode council \
   --roles '{"architect":{"max":1,"ttl":"infinite","caps":["add_item","add_column","broadcast","close_vote"]},"security":{"max":1,"ttl":"infinite","caps":["owner_column","reopen","note_any","broadcast","close_vote"]},"coder":{"max":4,"ttl":"bounded","caps":["self_claim","update_assigned"]}}' \
   --close-quorum '["architect","security"]'
 ```
 
 ## Command reference
 
-| Command | Role |
-| --- | --- |
-| `ledger init` | Create the SQLite database and apply schema triggers |
-| `ledger create` | Open a new ledger (`--room-mode orchestrator|team|council`, `--roles`, `--close-quorum`, `--columns-json`) |
-| `ledger grant` | Seed per-node permissions in `ledger_grant` |
-| `ledger join` | Claim a seat (`leader`, `planner`, `auditor`, `steward`, `worker`) and get `seat_secret` |
-| `ledger renew` | Extend an active worker seat's TTL lease |
-| `ledger release` | Release own seat, release a worker as leader/steward, or force-release as host |
-| `ledger seats` | List active room seats (secrets are never shown) |
-| `ledger close-vote` | Cast an append-only `approve` or `veto` vote for `council` close quorum |
-| `ledger send` | Post an append-only message (`info`, `question`, `conflict`, `decision`) |
-| `ledger inbox` | Pull unread messages after `--since-seq` |
-| `ledger ack` | Mark message IDs as acknowledged for the calling node |
-| `ledger watch` | Background listener: exits `0` with JSON as soon as a message arrives |
-| `ledger read` | Read metadata, columns, items, and optional events |
-| `ledger add-items` | Batch-add items in one idempotent request |
-| `ledger update-item` | Update fields, `ext`, `refs`, archive state, or note |
-| `ledger add-column` | Declare a typed custom column (max 20 active) |
-| `ledger update-column` | Edit label/description, append options, or deprecate |
-| `ledger close` | Close a ledger (blocks new writes; replays retries) |
-| `ledger replay` | Verify `ledger_event` replay equals `ledger_item` |
-| `ledger export` | Export ledger as `markdown` or RFC 4180 `csv` |
+Six canonical command groups (`ledger <group> --help` for flags; `--version` prints the version):
+
+| Group | Subcommands | Role |
+| --- | --- | --- |
+| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Ledger lifecycle, snapshots, close-quorum voting, replay, and Markdown/CSV export |
+| `ledger seat` | `join`, `renew`, `release`, `list`, `grant` | Seat leases, TTL renewal, release, roster listing, and per-node grants |
+| `ledger item` | `add`, `update` | Batch-add items and update fields, `ext`, `refs`, archive state, or notes |
+| `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit or deprecate them |
+| `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acks |
+| `ledger watch` | *(top-level)* | Wake on new messages, `--until-items-done <codes|*>`, or ledger close |
+
+Legacy flat commands remain supported as hidden backward-compatible aliases.
 
 ## Programmatic API
 

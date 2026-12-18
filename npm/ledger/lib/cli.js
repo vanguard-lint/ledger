@@ -2,19 +2,113 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { version: PKG_VERSION } = require('../package.json');
 const { LedgerStore } = require('./store');
 const { ERROR_CODES, LedgerError } = require('./validation');
 
-function parseArgs(argv) {
-  const args = argv.slice(2);
-  const cmd = args[0];
+const GROUP_MAP = Object.freeze({
+  room: Object.freeze({
+    init: 'init',
+    create: 'create',
+    read: 'read',
+    vote: 'close-vote',
+    close: 'close',
+    replay: 'replay',
+    export: 'export',
+  }),
+  seat: Object.freeze({
+    join: 'join',
+    renew: 'renew',
+    release: 'release',
+    list: 'seats',
+    grant: 'grant',
+  }),
+  item: Object.freeze({
+    add: 'add-items',
+    update: 'update-item',
+  }),
+  col: Object.freeze({
+    add: 'add-column',
+    update: 'update-column',
+  }),
+  msg: Object.freeze({
+    send: 'send',
+    inbox: 'inbox',
+    ack: 'ack',
+  }),
+});
+
+const GROUP_HELP = Object.freeze({
+  room: [
+    'ledger room — lifecycle, snapshots, voting, replay, and export',
+    '',
+    'Subcommands:',
+    '  room init    --db <path>',
+    '  room create  --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path|->] ',
+    '  room read    --ledger <id> [--include-archived] [--include-deprecated] [--include-events] [--status <s>] [--assignee <node>]',
+    '  room vote    --ledger <id> [--secret <token>] --vote approve|veto [--reason <text>]',
+    '  room close   --ledger <id> [--secret <token>]',
+    '  room replay  --ledger <id>',
+    '  room export  --ledger <id> --format markdown|csv [--out <path>] [--include-archived] [--include-deprecated] [--status <s>] [--assignee <node>]',
+    '',
+  ],
+  seat: [
+    'ledger seat — seat leases, TTL renewal, release, roster, and grants',
+    '',
+    'Subcommands:',
+    '  seat join     --ledger <id> --node <id> [--role auto|leader|planner|auditor|steward|worker|<custom>] [--ttl 300]',
+    '  seat renew    --ledger <id> [--secret <token>] [--ttl <sec>]',
+    '  seat release  --ledger <id> [--secret <token>] [--target <node>] [--force-actor <type:id>]',
+    '  seat list     --ledger <id> [--include-released]',
+    '  seat grant    --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
+    '',
+  ],
+  item: [
+    'ledger item — work item mutations (--json <payload> or --file <path|->)',
+    '',
+    'Subcommands:',
+    '  item add     --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <array> | --file <path|->',
+    '  item update  --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --item <id> --json <obj> | --file <path|->',
+    '',
+  ],
+  col: [
+    'ledger col — typed custom column declarations (--json <payload> or --file <path|->)',
+    '',
+    'Subcommands:',
+    '  col add     --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <obj> | --file <path|->',
+    '  col update  --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <obj> | --file <path|->',
+    '',
+  ],
+  msg: [
+    'ledger msg — append-only coordination mailbox',
+    '',
+    'Subcommands:',
+    '  msg send   --ledger <id> [--actor <type:id>] [--secret <token>] --to <node|*> [--kind info|question|conflict|decision] [--item <id>] [--correlation <id>] --body <text>',
+    '  msg inbox  --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--include-acked] [--limit 50]',
+    '  msg ack    --ledger <id> [--actor <type:id>] [--secret <token>] --ids <id1,id2,...>',
+    '',
+  ],
+  watch: [
+    'ledger watch — block until new messages arrive, target items finish, or the ledger closes',
+    '',
+    'Usage:',
+    '  ledger watch --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--until-items-done <code1,code2|*>] [--until-closed] [--once] [--interval 500] [--timeout 300]',
+    '',
+  ],
+});
+
+function parseFlags(tokens) {
   const flags = {};
-  for (let i = 1; i < args.length; i++) {
-    const token = args[i];
-    if (token.startsWith('--')) {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === '-h') {
+      flags.help = true;
+    } else if (token === '-v') {
+      flags.version = true;
+    } else if (token.startsWith('--')) {
       const key = token.slice(2);
-      const next = args[i + 1];
-      if (next === undefined || next.startsWith('--')) {
+      const next = tokens[i + 1];
+      if (next === undefined || (next.startsWith('--') && next !== '--')) {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -22,7 +116,43 @@ function parseArgs(argv) {
       }
     }
   }
-  return { cmd, flags };
+  return flags;
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const first = args[0];
+  if (!first || first === '--help' || first === '-h' || first === 'help') {
+    return { cmd: 'help', group: null, flags: {} };
+  }
+  if (first === '--version' || first === '-v' || first === 'version') {
+    return { cmd: 'version', group: null, flags: {} };
+  }
+  if (first === 'watch') {
+    const flags = parseFlags(args.slice(1));
+    if (flags.help) return { cmd: 'help', group: 'watch', flags };
+    return { cmd: 'watch', group: 'watch', flags };
+  }
+  if (Object.prototype.hasOwnProperty.call(GROUP_MAP, first)) {
+    const sub = args[1];
+    if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
+      return { cmd: 'help', group: first, flags: {} };
+    }
+    const mapped = GROUP_MAP[first][sub];
+    if (!mapped) {
+      const valid = Object.keys(GROUP_MAP[first]).join(', ');
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `unknown subcommand "${sub}" for "ledger ${first}" (expected: ${valid})`
+      );
+    }
+    const flags = parseFlags(args.slice(2));
+    if (flags.help) return { cmd: 'help', group: first, flags };
+    return { cmd: mapped, group: first, flags };
+  }
+  // Legacy flat command alias (backward-compatible)
+  const flags = parseFlags(args.slice(1));
+  return { cmd: first, group: null, flags };
 }
 
 function parseActorFlag(raw) {
@@ -49,51 +179,109 @@ function getSecretFlag(flags) {
   return undefined;
 }
 
-function parseJsonFlag(flags) {
+function readJsonFileOrStdin(filePath) {
+  const raw = filePath === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(filePath, 'utf8');
+  return JSON.parse(raw);
+}
+
+function parseJsonFlag(flags, hint) {
   if (flags.file) {
-    return JSON.parse(fs.readFileSync(flags.file, 'utf8'));
+    return readJsonFileOrStdin(flags.file);
   }
   if (flags.json) {
     return JSON.parse(flags.json);
   }
-  throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'provide --json <payload> or --file <path>');
+  const suffix = hint ? ` (e.g. ${hint})` : '';
+  throw new LedgerError(
+    ERROR_CODES.INVALID_INPUT,
+    `provide --json <payload> or --file <path|->${suffix}`
+  );
 }
 
-function printHelp() {
+function printHelp(group = null) {
+  if (group && GROUP_HELP[group]) {
+    process.stdout.write(`${GROUP_HELP[group].join('\n')}\n`);
+    return;
+  }
   process.stdout.write(
     [
-      'ledger — event-sourced SQLite work ledger for multi-agent workflows',
+      `ledger v${PKG_VERSION} — event-sourced SQLite work ledger for multi-agent workflows`,
       '',
-      'Commands:',
-      '  init           --db <path>',
-      '  create         --db <path> --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path>]',
-      '  grant          --db <path> --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
-      '  join           --db <path> --ledger <id> --node <id> [--role auto|leader|planner|auditor|steward|worker] [--ttl 300]',
-      '  renew          --db <path> --ledger <id> [--secret <token>] [--ttl <sec>]',
-      '  release        --db <path> --ledger <id> [--secret <token>] [--target <node>] [--force-actor <type:id>]',
-      '  seats          --db <path> --ledger <id> [--include-released]',
-      '  close-vote     --db <path> --ledger <id> [--secret <token>] --vote approve|veto [--reason <text>]',
-      '  send           --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --to <node|*> [--kind info|question|conflict|decision] [--item <id>] [--correlation <id>] --body <text>',
-      '  inbox          --db <path> --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--include-acked] [--limit 50]',
-      '  ack            --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --ids <id1,id2,...>',
-      '  watch          --db <path> --ledger <id> [--node <id>] [--secret <token>] [--since-seq 0] [--once] [--interval 500] [--timeout 300]',
-      '  read           --db <path> --ledger <id> [--include-archived] [--include-deprecated] [--include-events] [--status <s>] [--assignee <node>]',
-      '  add-column     --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <obj>',
-      '  update-column  --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <obj>',
-      '  add-items      --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <array>',
-      '  update-item    --db <path> --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --item <id> --json <obj>',
-      '  close          --db <path> --ledger <id> [--secret <token>]',
-      '  replay         --db <path> --ledger <id>',
-      '  export         --db <path> --ledger <id> --format markdown|csv [--out <path>] [--include-archived] [--include-deprecated] [--status <s>] [--assignee <node>]',
+      'Usage: ledger <group> <subcommand> [--db .ledger/ledger.db] [flags]',
+      '',
+      'Command groups (run "ledger <group> --help" for flags):',
+      '  room   init | create | read | vote | close | replay | export',
+      '  seat   join | renew | release | list | grant',
+      '  item   add | update',
+      '  col    add | update',
+      '  msg    send | inbox | ack',
+      '  watch  block until messages arrive, target items finish, or ledger closes',
+      '',
+      'Global flags:',
+      '  --help, -h     Show help',
+      '  --version, -v  Print version',
       '',
     ].join('\n')
   );
 }
 
+function evaluateItemsDone(items, spec) {
+  if (spec === '*' || spec === true) {
+    if (items.length === 0) return { ready: false, summary: [] };
+    const ready = items.every((it) => it.status === 'done');
+    return {
+      ready,
+      summary: items.map((it) => ({
+        item_id: it.item_id,
+        code: it.code,
+        status: it.status,
+        version: it.version,
+      })),
+    };
+  }
+  const codes = String(spec)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (codes.length === 0) return { ready: false, summary: [] };
+  const byCode = new Map(items.map((it) => [it.code, it]));
+  const matched = [];
+  for (const c of codes) {
+    const it = byCode.get(c);
+    if (!it) return { ready: false, summary: [] };
+    matched.push(it);
+  }
+  return {
+    ready: matched.every((it) => it.status === 'done'),
+    summary: matched.map((it) => ({
+      item_id: it.item_id,
+      code: it.code,
+      status: it.status,
+      version: it.version,
+    })),
+  };
+}
+
 async function runCli(argv = process.argv) {
-  const { cmd, flags } = parseArgs(argv);
-  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
-    printHelp();
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (err) {
+    const out =
+      err instanceof LedgerError
+        ? err.toJSON()
+        : { error: 'internal_error', message: err.message };
+    process.stderr.write(`${JSON.stringify(out)}\n`);
+    return 1;
+  }
+
+  const { cmd, group, flags } = parsed;
+  if (cmd === 'help') {
+    printHelp(group);
+    return 0;
+  }
+  if (cmd === 'version') {
+    process.stdout.write(`${PKG_VERSION}\n`);
     return 0;
   }
 
@@ -111,7 +299,7 @@ async function runCli(argv = process.argv) {
       case 'create': {
         let columns = [];
         if (flags['columns-file']) {
-          columns = JSON.parse(fs.readFileSync(flags['columns-file'], 'utf8'));
+          columns = readJsonFileOrStdin(flags['columns-file']);
         } else if (flags['columns-json']) {
           columns = JSON.parse(flags['columns-json']);
         }
@@ -187,7 +375,10 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'send': {
-        const body = flags.body !== undefined ? String(flags.body) : parseJsonFlag(flags).body;
+        const body =
+          flags.body !== undefined
+            ? String(flags.body)
+            : parseJsonFlag(flags, 'ledger msg send --ledger <id> --to "*" --body "hello"').body;
         const res = store.sendMessage({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -214,9 +405,13 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'ack': {
-        const ids = typeof flags.ids === 'string'
-          ? flags.ids.split(',').map((s) => s.trim()).filter(Boolean)
-          : parseJsonFlag(flags);
+        const ids =
+          typeof flags.ids === 'string'
+            ? flags.ids
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : parseJsonFlag(flags, 'ledger msg ack --ledger <id> --ids lm_1,lm_2');
         const res = store.ackMessages({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -228,31 +423,84 @@ async function runCli(argv = process.argv) {
       }
       case 'watch': {
         const sinceSeq = flags['since-seq'] !== undefined ? Number(flags['since-seq']) : 0;
-        const intervalMs = Math.max(100, flags.interval !== undefined ? Number(flags.interval) : 500);
+        const intervalMs = Math.max(
+          100,
+          flags.interval !== undefined ? Number(flags.interval) : 500
+        );
         const timeoutSec = flags.timeout !== undefined ? Number(flags.timeout) : 300;
         const deadline = Date.now() + timeoutSec * 1000;
         const once = flags.once !== 'false';
+        const untilItemsDone = flags['until-items-done'];
+        const untilClosed = Boolean(flags['until-closed']);
+        const secret = getSecretFlag(flags);
+        const checkInbox =
+          Boolean(flags.node || secret) || (!untilItemsDone && !untilClosed);
         let cursor = sinceSeq;
 
-        // Validate arguments immediately on first read
         while (true) {
-          const res = store.readInbox({
-            ledger_id: flags.ledger,
-            node_id: flags.node,
-            seat_secret: getSecretFlag(flags),
-            since_seq: cursor,
-            include_acked: false,
-          });
-          if (res.messages.length > 0) {
-            cursor = res.last_seq;
-            process.stdout.write(
-              `${JSON.stringify({ ok: true, timed_out: false, last_seq: cursor, messages: res.messages })}\n`
-            );
-            if (once) return 0;
+          if (checkInbox) {
+            const res = store.readInbox({
+              ledger_id: flags.ledger,
+              node_id: flags.node,
+              seat_secret: secret,
+              since_seq: cursor,
+              include_acked: false,
+            });
+            if (res.messages.length > 0) {
+              cursor = res.last_seq;
+              process.stdout.write(
+                `${JSON.stringify({
+                  ok: true,
+                  timed_out: false,
+                  reason: 'messages',
+                  last_seq: cursor,
+                  messages: res.messages,
+                })}\n`
+              );
+              if (once) return 0;
+            }
           }
+
+          const state = store.ledgerRead({ ledger_id: flags.ledger });
+          if (state.ledger.status === 'closed') {
+            process.stdout.write(
+              `${JSON.stringify({
+                ok: true,
+                timed_out: false,
+                reason: 'ledger_closed',
+                last_seq: cursor,
+                messages: [],
+              })}\n`
+            );
+            return 0;
+          }
+
+          if (untilItemsDone) {
+            const check = evaluateItemsDone(state.items, untilItemsDone);
+            if (check.ready) {
+              process.stdout.write(
+                `${JSON.stringify({
+                  ok: true,
+                  timed_out: false,
+                  reason: 'items_done',
+                  last_seq: cursor,
+                  messages: [],
+                  items_summary: check.summary,
+                })}\n`
+              );
+              if (once) return 0;
+            }
+          }
+
           if (Date.now() >= deadline) {
             process.stdout.write(
-              `${JSON.stringify({ ok: true, timed_out: true, last_seq: cursor, messages: [] })}\n`
+              `${JSON.stringify({
+                ok: true,
+                timed_out: true,
+                reason: 'timeout',
+                last_seq: cursor,
+                messages: [],
+              })}\n`
             );
             return 0;
           }
@@ -272,7 +520,10 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'add-column': {
-        const payload = parseJsonFlag(flags);
+        const payload = parseJsonFlag(
+          flags,
+          'ledger col add --ledger <id> --key c1 --json \'{"key":"verdict","label":"Verdict","type":"text"}\''
+        );
         const res = store.ledgerAddColumn({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -285,7 +536,10 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'update-column': {
-        const payload = parseJsonFlag(flags);
+        const payload = parseJsonFlag(
+          flags,
+          'ledger col update --ledger <id> --key c2 --json \'{"key":"verdict","label":"Audit Verdict"}\''
+        );
         const res = store.ledgerUpdateColumn({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -298,7 +552,10 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'add-items': {
-        const items = parseJsonFlag(flags);
+        const items = parseJsonFlag(
+          flags,
+          'ledger item add --ledger <id> --key b1 --json \'[{"code":"T1","title":"Task"}]\''
+        );
         const res = store.ledgerAddItems({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -311,7 +568,10 @@ async function runCli(argv = process.argv) {
         return 0;
       }
       case 'update-item': {
-        const payload = parseJsonFlag(flags);
+        const payload = parseJsonFlag(
+          flags,
+          'ledger item update --ledger <id> --key u1 --item <id> --json \'{"expected_version":1,"set":{"status":"doing"}}\''
+        );
         const res = store.ledgerUpdateItem({
           ledger_id: flags.ledger,
           actor: parseOptionalActorFlag(flags.actor),
@@ -349,14 +609,19 @@ async function runCli(argv = process.argv) {
           const outPath = path.resolve(flags.out);
           fs.mkdirSync(path.dirname(outPath), { recursive: true });
           fs.writeFileSync(outPath, output, 'utf8');
-          process.stdout.write(`${JSON.stringify({ ok: true, out: flags.out, format: flags.format || 'markdown' })}\n`);
+          process.stdout.write(
+            `${JSON.stringify({ ok: true, out: flags.out, format: flags.format || 'markdown' })}\n`
+          );
         } else {
           process.stdout.write(output);
         }
         return 0;
       }
       default:
-        throw new LedgerError(ERROR_CODES.INVALID_INPUT, `unknown command: ${cmd}`);
+        throw new LedgerError(
+          ERROR_CODES.INVALID_INPUT,
+          `unknown command: ${cmd} (run "ledger --help" for the 6 command groups)`
+        );
     }
   } catch (err) {
     const out =

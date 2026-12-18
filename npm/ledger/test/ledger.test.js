@@ -2065,3 +2065,211 @@ test('33. council custom capability roles (architect, security, coder) enforce c
     store.close();
   }
 });
+
+test('34. CLI --version / -v and 6-group help output', () => {
+  const pkg = require('../package.json');
+  const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
+
+  const v1 = execFileSync(process.execPath, [binPath, '--version'], { encoding: 'utf8' });
+  assert.equal(v1.trim(), pkg.version);
+
+  const v2 = execFileSync(process.execPath, [binPath, '-v'], { encoding: 'utf8' });
+  assert.equal(v2.trim(), pkg.version);
+
+  const help = execFileSync(process.execPath, [binPath, '--help'], { encoding: 'utf8' });
+  for (const grp of ['room', 'seat', 'item', 'col', 'msg', 'watch']) {
+    assert.ok(help.includes(`  ${grp}`), `help should list group "${grp}"`);
+  }
+
+  const roomHelp = execFileSync(process.execPath, [binPath, 'room', '--help'], { encoding: 'utf8' });
+  assert.ok(roomHelp.includes('room create'));
+  assert.ok(roomHelp.includes('room vote'));
+});
+
+test('35. CLI 6-group end-to-end flow with --file UTF-8 payload and usage hint on missing --json', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-6grp-'));
+  const dbPath = path.join(tmpDir, 'ledger.db');
+  const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
+  const run = (args) =>
+    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { encoding: 'utf8' }));
+
+  try {
+    assert.equal(run(['room', 'init']).ok, true);
+    const created = run([
+      'room', 'create',
+      '--workflow', 'wf_6grp',
+      '--run', 'r1',
+      '--room-mode', 'council',
+      '--columns-json',
+      JSON.stringify([
+        { key: 'dod_evidence', label: 'DoD', type: 'text', description: 'Proof', required_for_done: true },
+      ]),
+    ]);
+    const lid = created.ledger_id;
+
+    const planner = run(['seat', 'join', '--ledger', lid, '--node', 'planner-1', '--role', 'planner']);
+    const auditor = run(['seat', 'join', '--ledger', lid, '--node', 'auditor-1', '--role', 'auditor']);
+    const worker = run(['seat', 'join', '--ledger', lid, '--node', 'worker-1', '--role', 'worker', '--ttl', '120']);
+    assert.equal(run(['seat', 'list', '--ledger', lid]).seats.length, 3);
+
+    // Missing --json prints usage hint
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [binPath, 'item', 'add', '--db', dbPath, '--ledger', lid, '--secret', planner.seat_secret, '--key', 'bad1'],
+          { encoding: 'utf8', stdio: 'pipe' }
+        ),
+      (err) => err.stderr && err.stderr.includes('ledger item add')
+    );
+
+    // Auditor declares owner column via `col add`
+    run([
+      'col', 'add',
+      '--ledger', lid,
+      '--secret', auditor.seat_secret,
+      '--key', 'col-1',
+      '--json',
+      JSON.stringify({ key: 'verdict', label: 'Verdict', type: 'text', description: 'Audit', write_policy: 'owner' }),
+    ]);
+
+    // Planner adds item with Vietnamese diacritics via --file
+    const payloadFile = path.join(tmpDir, 'items.json');
+    fs.writeFileSync(
+      payloadFile,
+      JSON.stringify([{ code: 'DOC-1', title: 'Kiểm định tài liệu tiếng Việt có dấu', assignee_node_id: 'worker-1' }]),
+      'utf8'
+    );
+    const added = run([
+      'item', 'add',
+      '--ledger', lid,
+      '--secret', planner.seat_secret,
+      '--key', 'add-1',
+      '--file', payloadFile,
+    ]);
+    const itemId = added.items[0].item_id;
+    assert.equal(added.items[0].title, 'Kiểm định tài liệu tiếng Việt có dấu');
+
+    // Worker updates via `item update` and sends via `msg send`
+    run([
+      'item', 'update',
+      '--ledger', lid,
+      '--secret', worker.seat_secret,
+      '--key', 'u-1',
+      '--item', itemId,
+      '--json',
+      JSON.stringify({ expected_version: 1, set: { status: 'doing' } }),
+    ]);
+    run([
+      'item', 'update',
+      '--ledger', lid,
+      '--secret', worker.seat_secret,
+      '--key', 'u-2',
+      '--item', itemId,
+      '--json',
+      JSON.stringify({ expected_version: 2, set: { status: 'done', ext: { dod_evidence: 'Tất cả 100% đạt' } } }),
+    ]);
+
+    const sent = run([
+      'msg', 'send',
+      '--ledger', lid,
+      '--secret', worker.seat_secret,
+      '--to', 'auditor-1',
+      '--kind', 'decision',
+      '--body', 'Sẵn sàng kiểm duyệt',
+    ]);
+    const inbox = run(['msg', 'inbox', '--ledger', lid, '--secret', auditor.seat_secret, '--since-seq', '0']);
+    assert.equal(inbox.messages.length, 1);
+    run(['msg', 'ack', '--ledger', lid, '--secret', auditor.seat_secret, '--ids', sent.message.message_id]);
+
+    // Quorum vote + close + replay via `room`
+    run(['room', 'vote', '--ledger', lid, '--secret', planner.seat_secret, '--vote', 'approve']);
+    run(['room', 'vote', '--ledger', lid, '--secret', auditor.seat_secret, '--vote', 'approve']);
+    const closed = run(['room', 'close', '--ledger', lid, '--secret', planner.seat_secret]);
+    assert.equal(closed.status, 'closed');
+    assert.equal(run(['room', 'replay', '--ledger', lid]).ok, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('36. CLI watch --until-items-done wakes on items_done and on ledger_closed', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-watch-items-'));
+  const dbPath = path.join(tmpDir, 'ledger.db');
+  const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
+  const run = (args) =>
+    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { encoding: 'utf8' }));
+
+  try {
+    const created = run(['room', 'create', '--workflow', 'wf_w', '--run', 'r1', '--room-mode', 'team']);
+    const lid = created.ledger_id;
+    const peer = run(['seat', 'join', '--ledger', lid, '--node', 'peer-1', '--ttl', '120']);
+    const added = run([
+      'item', 'add',
+      '--ledger', lid,
+      '--secret', peer.seat_secret,
+      '--key', 'a1',
+      '--json',
+      JSON.stringify([{ code: 'W1', title: 'Task 1', assignee_node_id: 'peer-1' }]),
+    ]);
+    const itemId = added.items[0].item_id;
+
+    // Not done yet -> times out quickly
+    const timedOut = run([
+      'watch',
+      '--ledger', lid,
+      '--until-items-done', 'W1',
+      '--once',
+      '--interval', '100',
+      '--timeout', '0.2',
+    ]);
+    assert.equal(timedOut.timed_out, true);
+    assert.equal(timedOut.reason, 'timeout');
+
+    // Mark W1 done -> wakes immediately with reason=items_done
+    run([
+      'item', 'update',
+      '--ledger', lid,
+      '--secret', peer.seat_secret,
+      '--key', 'u1',
+      '--item', itemId,
+      '--json',
+      JSON.stringify({ expected_version: 1, set: { status: 'doing' } }),
+    ]);
+    run([
+      'item', 'update',
+      '--ledger', lid,
+      '--secret', peer.seat_secret,
+      '--key', 'u2',
+      '--item', itemId,
+      '--json',
+      JSON.stringify({ expected_version: 2, set: { status: 'done' } }),
+    ]);
+
+    const woke = run([
+      'watch',
+      '--ledger', lid,
+      '--until-items-done', '*',
+      '--once',
+      '--timeout', '2',
+    ]);
+    assert.equal(woke.timed_out, false);
+    assert.equal(woke.reason, 'items_done');
+    assert.equal(woke.items_summary.length, 1);
+    assert.equal(woke.items_summary[0].code, 'W1');
+
+    // Close ledger -> watch wakes immediately with reason=ledger_closed
+    run(['room', 'close', '--ledger', lid, '--secret', peer.seat_secret]);
+    const closedWake = run([
+      'watch',
+      '--ledger', lid,
+      '--until-closed',
+      '--once',
+      '--timeout', '2',
+    ]);
+    assert.equal(closedWake.timed_out, false);
+    assert.equal(closedWake.reason, 'ledger_closed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
