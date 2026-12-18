@@ -2,24 +2,24 @@
   "version": 1,
   "docs": {
     "adversarial-evolution": {
-      "anchor": "defacfc175fc73ccff26a44fc2d6f3e2e8b7a368",
-      "observed_at": "2026-12-18T16:42:20Z",
+      "anchor": "1ac5e8ef51c53ea8d7a7d88ef620ea7dfe8e4e76",
+      "observed_at": "2026-12-18T17:09:42Z",
       "scope_tree_hash": "sha256v2:cbfbe613eaa0b8581425fb3a29ff19db53ce307b401a6cda32633655988bdfc4",
       "scope_file_count": 1,
       "content_hash": "sha256:da28a61913e1dd5c5cd0eeda6cb94872fc85f65e7757b0731c23775c01b42641"
     },
     "engine": {
-      "anchor": "defacfc175fc73ccff26a44fc2d6f3e2e8b7a368",
-      "observed_at": "2026-12-18T16:42:20Z",
-      "scope_tree_hash": "sha256v2:27e404cfecc60fac88ad92bf70b481d78e32c72d88b4194802de13ff484772e0",
-      "scope_file_count": 8,
-      "content_hash": "sha256:a4040edcbf57ca9a8e6b114b23b2e4d81c7ca6b6a8b82b831ebae6c57e3a56df"
+      "anchor": "1ac5e8ef51c53ea8d7a7d88ef620ea7dfe8e4e76",
+      "observed_at": "2026-12-18T17:09:42Z",
+      "scope_tree_hash": "sha256v2:8bdb7b6dd4b2f7bd229d25b5cd875ce51a8667437de856ae1be46b0e7850faa4",
+      "scope_file_count": 9,
+      "content_hash": "sha256:93d3a968807fa61fde57cd5885a010ede060efa8412ffef628ca5d9023cca3ff"
     },
     "ledger": {
-      "anchor": "defacfc175fc73ccff26a44fc2d6f3e2e8b7a368",
-      "observed_at": "2026-12-18T16:42:20Z",
-      "scope_tree_hash": "sha256v2:21cb1cc0b88fe8185a74d5ff6d05cb8520061813ce12409fac0f41e42c522e80",
-      "scope_file_count": 9,
+      "anchor": "1ac5e8ef51c53ea8d7a7d88ef620ea7dfe8e4e76",
+      "observed_at": "2026-12-18T17:09:41Z",
+      "scope_tree_hash": "sha256v2:8eddf63271005b88b398e9b606a943cc8ae498c2192c6619921248f550c1e7e3",
+      "scope_file_count": 10,
       "content_hash": "sha256:93ff937021c21d3a1f813ed755660964cd3ac82b6a1519eb800ca5cf2a5268a1"
     }
   }
