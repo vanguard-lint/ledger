@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS ledger_item (
                         CHECK (json_valid(blocked_by) AND json_type(blocked_by) = 'array'),
   owned_paths         TEXT NOT NULL DEFAULT '[]'
                         CHECK (json_valid(owned_paths) AND json_type(owned_paths) = 'array'),
+  requires_review     INTEGER NOT NULL DEFAULT 0 CHECK (requires_review IN (0, 1)),
   refs                TEXT NOT NULL DEFAULT '{}'
                         CHECK (json_valid(refs) AND json_type(refs) = 'object'),
   latest_note         TEXT,
@@ -246,6 +247,27 @@ CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_update BEFORE UPDATE ON le
 BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS trg_ledger_close_vote_no_delete BEFORE DELETE ON ledger_close_vote
 BEGIN SELECT RAISE(ABORT, 'ledger_close_vote is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS ledger_item_review (
+  review_id  TEXT PRIMARY KEY NOT NULL,
+  ledger_id  TEXT NOT NULL REFERENCES ledger(ledger_id),
+  item_id    TEXT NOT NULL,
+  seat_id    TEXT NOT NULL REFERENCES ledger_seat(seat_id),
+  node_id    TEXT NOT NULL,
+  role       TEXT NOT NULL,
+  verdict    TEXT NOT NULL CHECK (verdict IN ('approve','reject')),
+  commit_sha TEXT NOT NULL CHECK (length(commit_sha) BETWEEN 4 AND 64),
+  reason     TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (ledger_id, item_id) REFERENCES ledger_item (ledger_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_item_review_item
+  ON ledger_item_review (ledger_id, item_id, created_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_ledger_item_review_no_update BEFORE UPDATE ON ledger_item_review
+BEGIN SELECT RAISE(ABORT, 'ledger_item_review is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ledger_item_review_no_delete BEFORE DELETE ON ledger_item_review
+BEGIN SELECT RAISE(ABORT, 'ledger_item_review is append-only'); END;
 `;
 
 module.exports = { SCHEMA_SQL };

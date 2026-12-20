@@ -2639,3 +2639,118 @@ test('42. owned_paths blocks overlapping multi-writer assignments and replays wi
     store.close();
   }
 });
+
+test('43. item review verdict bound to commit SHA gates done transition and room summary flags stalled items', () => {
+  let fakeNow = Date.parse('2026-12-20T00:00:00.000Z');
+  const store = new LedgerStore(':memory:', { now: () => fakeNow });
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_rev', run_id: 'r1', room_mode: 'council' });
+    const planner = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'planner-1', prefer_role: 'planner' });
+    const auditor = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'auditor-1', prefer_role: 'auditor' });
+    const worker = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'worker-1', prefer_role: 'worker', ttl_sec: 600 });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'add-rev-1',
+      items: [
+        { code: 'S1', title: 'Auth crate', assignee_node_id: 'worker-1', requires_review: true },
+        { code: 'S2', title: 'Wiring', blocked_by: ['S1'] },
+      ],
+    });
+    assert.equal(items[0].requires_review, true);
+
+    // Move S1 to doing
+    const doing = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: worker.seat_secret,
+      idempotency_key: 's1-doing',
+      item_id: items[0].item_id,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+
+    // Attempting to mark done without an independent approve verdict must fail
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: worker.seat_secret,
+          idempotency_key: 's1-done-early',
+          item_id: items[0].item_id,
+          expected_version: doing.item.version,
+          set: { status: 'done' },
+        }),
+      (err) => err.code === ERROR_CODES.ITEM_REVIEW_REQUIRED
+    );
+
+    // Worker cannot review their own assigned item
+    assert.throws(
+      () =>
+        store.reviewItem({
+          ledger_id: ledger.ledger_id,
+          item_id: 'S1',
+          seat_secret: worker.seat_secret,
+          verdict: 'approve',
+          sha: 'abc1234',
+        }),
+      (err) => err.code === ERROR_CODES.PERMISSION_DENIED
+    );
+
+    // Auditor rejects first (still blocks done)
+    store.reviewItem({
+      ledger_id: ledger.ledger_id,
+      item_id: 'S1',
+      seat_secret: auditor.seat_secret,
+      verdict: 'reject',
+      sha: 'abc1234',
+      reason: 'clippy failed',
+    });
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: worker.seat_secret,
+          idempotency_key: 's1-done-after-reject',
+          item_id: items[0].item_id,
+          expected_version: doing.item.version,
+          set: { status: 'done' },
+        }),
+      (err) => err.code === ERROR_CODES.ITEM_REVIEW_REQUIRED
+    );
+
+    // Room summary flags S1 as STALLED when stalled_mins=0
+    const summaryBefore = store.summarizeRoom({ ledger_id: ledger.ledger_id, stalled_mins: 0 });
+    assert.equal(summaryBefore.counts.stalled, 1);
+    assert.match(summaryBefore.markdown, /STALLED/);
+    assert.match(summaryBefore.markdown, /reject@abc1234/);
+
+    // Auditor approves on new commit SHA -> now done succeeds
+    const approved = store.reviewItem({
+      ledger_id: ledger.ledger_id,
+      item_id: 'S1',
+      seat_secret: auditor.seat_secret,
+      verdict: 'approve',
+      sha: 'def5678',
+      reason: 'tests green',
+    });
+    assert.equal(approved.review.commit_sha, 'def5678');
+
+    const doneRes = store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: worker.seat_secret,
+      idempotency_key: 's1-done-ok',
+      item_id: items[0].item_id,
+      expected_version: doing.item.version,
+      set: { status: 'done' },
+    });
+    assert.equal(doneRes.item.status, 'done');
+
+    const summaryAfter = store.summarizeRoom({ ledger_id: ledger.ledger_id, stalled_mins: 30 });
+    assert.equal(summaryAfter.counts.done, 1);
+    assert.equal(summaryAfter.counts.unblocked, 1);
+    assert.match(summaryAfter.markdown, /approve@def5678/);
+  } finally {
+    store.close();
+  }
+});

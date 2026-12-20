@@ -18,6 +18,7 @@ const GROUP_MAP = Object.freeze({
     init: 'init',
     create: 'create',
     read: 'read',
+    summary: 'summary',
     vote: 'close-vote',
     close: 'close',
     replay: 'replay',
@@ -35,6 +36,7 @@ const GROUP_MAP = Object.freeze({
     get: 'get-item',
     add: 'add-items',
     update: 'update-item',
+    review: 'review-item',
   }),
   col: Object.freeze({
     add: 'add-column',
@@ -55,6 +57,7 @@ const GROUP_HELP = Object.freeze({
     '  room init    --db <path>',
     '  room create  --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--max-wip-per-node <n>] [--max-reopens <n>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path|->] ',
     '  room read    --ledger <id> [--include-archived] [--include-deprecated] [--include-events] [--status <s>] [--assignee <node>]',
+    '  room summary --ledger <id> [--stalled-mins 30] [--format markdown|json]',
     '  room vote    --ledger <id> [--secret <token>] --vote approve|veto [--reason <text>]',
     '  room close   --ledger <id> [--secret <token>]',
     '  room replay  --ledger <id>',
@@ -80,6 +83,7 @@ const GROUP_HELP = Object.freeze({
     '  item get     --ledger <id> --item <item_id|code> [--include-events]',
     '  item add     --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <array> | --file <path|->',
     '  item update  --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --item <id> --json <obj> | --file <path|->',
+    '  item review  --ledger <id> [--secret <token>] --item <id|code> --verdict approve|reject --sha <commit_sha> [--reason <text>]',
     '',
   ],
   col: [
@@ -729,6 +733,31 @@ async function runCli(argv = process.argv) {
         } else {
           process.stdout.write(output);
         }
+        return 0;
+      }
+      case 'summary': {
+        const summary = store.summarizeRoom({
+          ledger_id: flags.ledger,
+          stalled_mins: flags['stalled-mins'] !== undefined ? Number(flags['stalled-mins']) : 30,
+        });
+        if ((flags.format || 'markdown') === 'json') {
+          const { markdown, ...rest } = summary;
+          process.stdout.write(`${JSON.stringify(rest)}\n`);
+        } else {
+          process.stdout.write(summary.markdown);
+        }
+        return 0;
+      }
+      case 'review-item': {
+        const res = store.reviewItem({
+          ledger_id: flags.ledger,
+          item_id: flags.item,
+          seat_secret: getSecretFlag(flags),
+          verdict: flags.verdict,
+          sha: flags.sha,
+          reason: flags.reason || '',
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
         return 0;
       }
       default:

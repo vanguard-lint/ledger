@@ -77,6 +77,7 @@ ledger seat grant --ledger <id> --node <node> [--can-add-item] [--update-scope a
 ledger item get --ledger <id> --item <item_id|code> [--include-events]
 ledger item add --ledger <id> --secret <lsec_...> --key <key> --json '<items_array>'
 ledger item update --ledger <id> --secret <lsec_...> --key <key> --item <item_id> --json '<patch>'
+ledger item review --ledger <id> --secret <lsec_...> --item <item_id|code> --verdict approve|reject --sha <commit_sha> [--reason "..."]
 
 # 4. col — typed custom columns
 ledger col add --ledger <id> --secret <lsec_...> --key <key> --json '<col_obj>'

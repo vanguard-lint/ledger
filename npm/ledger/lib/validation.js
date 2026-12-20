@@ -35,6 +35,7 @@ const ERROR_CODES = Object.freeze({
   WIP_LIMIT_REACHED: 'wip_limit_reached',
   REOPEN_LIMIT_REACHED: 'reopen_limit_reached',
   OWNERSHIP_CONFLICT: 'ownership_conflict',
+  ITEM_REVIEW_REQUIRED: 'item_review_required',
 });
 
 class LedgerError extends Error {

@@ -24,11 +24,11 @@ const {
 } = require('./validation');
 
 const STRUCTURAL_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths', 'requires_review',
 ]);
 
 const ALLOWED_SET_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths', 'requires_review',
   'status', 'refs', 'ext',
 ]);
 
@@ -160,6 +160,7 @@ function parseItemRow(row) {
     ...row,
     blocked_by: row.blocked_by ? JSON.parse(row.blocked_by) : [],
     owned_paths: row.owned_paths ? JSON.parse(row.owned_paths) : [],
+    requires_review: Boolean(row.requires_review),
     refs: JSON.parse(row.refs),
     ext: JSON.parse(row.ext),
   };
@@ -250,6 +251,9 @@ class LedgerStore {
     }
     if (!itemCols.includes('owned_paths')) {
       this.db.exec("ALTER TABLE ledger_item ADD COLUMN owned_paths TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!itemCols.includes('requires_review')) {
+      this.db.exec('ALTER TABLE ledger_item ADD COLUMN requires_review INTEGER NOT NULL DEFAULT 0');
     }
   }
 
@@ -1607,6 +1611,174 @@ class LedgerStore {
     });
   }
 
+  reviewItem({ ledger_id, item_id, seat_secret, verdict, sha, reason = '' }) {
+    if (!['approve', 'reject'].includes(verdict)) {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `verdict must be "approve" or "reject", got "${verdict}"`
+      );
+    }
+    if (typeof sha !== 'string' || !/^[0-9a-fA-F]{4,64}$/.test(sha.trim())) {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        'sha must be a 4-64 character hexadecimal commit SHA'
+      );
+    }
+    if (typeof reason !== 'string') {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'reason must be a string');
+    }
+    if (verdict === 'reject' && reason.trim().length === 0) {
+      throw new LedgerError(ERROR_CODES.NOTE_REQUIRED, 'reject verdict requires a non-empty reason');
+    }
+
+    this._sweepExpiredSeats(ledger_id);
+    return this._withWriteTx(() => {
+      const ledger = this._getLedgerOrThrow(ledger_id);
+      if (ledger.status === 'closed') {
+        throw new LedgerError(ERROR_CODES.LEDGER_CLOSED, `ledger "${ledger_id}" is closed`);
+      }
+      const row = this.db
+        .prepare(
+          'SELECT * FROM ledger_item WHERE ledger_id = ? AND (item_id = ? OR code = ?) AND archived_at IS NULL'
+        )
+        .get(ledger_id, item_id, item_id);
+      if (!row) {
+        throw new LedgerError(ERROR_CODES.ITEM_NOT_FOUND, `item not found: ${item_id}`);
+      }
+      const item = parseItemRow(row);
+
+      const nowStr = this._nowIso();
+      const actor = this._resolveActorWithSeatInTx(ledger_id, undefined, seat_secret, nowStr);
+      const seat = this.db
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND node_id = ? AND released_at IS NULL')
+        .get(ledger_id, actor.id);
+
+      if (item.assignee_node_id && seat.node_id === item.assignee_node_id) {
+        throw new LedgerError(
+          ERROR_CODES.PERMISSION_DENIED,
+          `reviewer "${seat.node_id}" cannot review their own assigned item "${item.code}"`
+        );
+      }
+      if (ledger.room_mode === 'council') {
+        const canReview =
+          seatHasCouncilCap(ledger, seat, 'close_vote') || seatHasCouncilCap(ledger, seat, 'reopen');
+        if (!canReview) {
+          throw new LedgerError(
+            ERROR_CODES.PERMISSION_DENIED,
+            `role "${seat.role}" lacks review capability (requires "close_vote" or "reopen")`
+          );
+        }
+      } else if (ledger.room_mode === 'orchestrator' && seat.role !== 'leader') {
+        throw new LedgerError(
+          ERROR_CODES.PERMISSION_DENIED,
+          'reviewing items in orchestrator mode requires the "leader" seat'
+        );
+      }
+
+      const reviewId = generateUlid('lr_');
+      const normalizedSha = sha.trim().toLowerCase();
+      this.db
+        .prepare(
+          `INSERT INTO ledger_item_review
+             (review_id, ledger_id, item_id, seat_id, node_id, role, verdict, commit_sha, reason, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          reviewId,
+          ledger_id,
+          item.item_id,
+          seat.seat_id,
+          seat.node_id,
+          seat.role,
+          verdict,
+          normalizedSha,
+          reason,
+          nowStr
+        );
+
+      const saved = this.db
+        .prepare('SELECT * FROM ledger_item_review WHERE review_id = ?')
+        .get(reviewId);
+      return { review: saved, item_code: item.code };
+    });
+  }
+
+  summarizeRoom({ ledger_id, stalled_mins = 30 } = {}) {
+    const mins = Number(stalled_mins);
+    if (!Number.isFinite(mins) || mins < 0) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'stalled_mins must be a non-negative number');
+    }
+    this._sweepExpiredSeats(ledger_id);
+    const ledger = this._getLedgerOrThrow(ledger_id);
+    const rawItems = this.db
+      .prepare('SELECT * FROM ledger_item WHERE ledger_id = ? AND archived_at IS NULL ORDER BY position ASC')
+      .all(ledger_id);
+    const items = rawItems.map(parseItemRow);
+    const doneCodes = new Set(items.filter((i) => i.status === 'done').map((i) => i.code));
+    const latestReviewStmt = this.db.prepare(
+      'SELECT * FROM ledger_item_review WHERE ledger_id = ? AND item_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
+    );
+    const nowMs = Date.now();
+    const stalledThresholdMs = mins * 60_000;
+
+    const rows = items.map((it) => {
+      const pendingDeps = it.blocked_by.filter((c) => !doneCodes.has(c));
+      const latestReview = latestReviewStmt.get(ledger_id, it.item_id) || null;
+      const ageMins = Math.max(0, Math.floor((nowMs - Date.parse(it.updated_at)) / 60_000));
+      const isStalled = it.status === 'doing' && nowMs - Date.parse(it.updated_at) >= stalledThresholdMs;
+      const needsReview =
+        it.requires_review && it.status !== 'done' && (!latestReview || latestReview.verdict !== 'approve');
+      let state = it.status;
+      if (it.status === 'todo' && pendingDeps.length === 0) state = 'unblocked';
+      else if (it.status === 'todo' && pendingDeps.length > 0) state = 'waiting_deps';
+      else if (isStalled) state = `STALLED (${ageMins}m)`;
+      else if (it.status === 'doing' && needsReview) state = 'doing (needs review)';
+      return {
+        code: it.code,
+        title: it.title,
+        status: it.status,
+        state,
+        assignee: it.assignee_node_id || '-',
+        pending_deps: pendingDeps,
+        requires_review: it.requires_review,
+        review_verdict: latestReview ? `${latestReview.verdict}@${latestReview.commit_sha.slice(0, 7)}` : '-',
+        age_mins: ageMins,
+        stalled: isStalled,
+      };
+    });
+
+    const counts = {
+      total: rows.length,
+      done: rows.filter((r) => r.status === 'done').length,
+      doing: rows.filter((r) => r.status === 'doing').length,
+      unblocked: rows.filter((r) => r.state === 'unblocked').length,
+      stalled: rows.filter((r) => r.stalled).length,
+      blocked: rows.filter((r) => r.status === 'blocked' || r.pending_deps.length > 0).length,
+    };
+
+    const lines = [
+      `# Room Summary: ${ledger.name} (${ledger.ledger_id}) — mode=${ledger.room_mode}, status=${ledger.status}`,
+      `Progress: ${counts.done}/${counts.total} done | ${counts.doing} doing | ${counts.unblocked} unblocked | ${counts.stalled} stalled (>=${mins}m)`,
+      '',
+      '| Code | State | Assignee | Waiting On | Review | Title |',
+      '| --- | --- | --- | --- | --- | --- |',
+      ...rows.map(
+        (r) =>
+          `| ${r.code} | ${r.state} | ${r.assignee} | ${r.pending_deps.length ? r.pending_deps.join(', ') : '-'} | ${r.review_verdict} | ${r.title.replace(/\|/g, '\\|')} |`
+      ),
+    ];
+    return {
+      ledger_id: ledger.ledger_id,
+      name: ledger.name,
+      room_mode: ledger.room_mode,
+      status: ledger.status,
+      stalled_mins: mins,
+      counts,
+      items: rows,
+      markdown: `${lines.join('\n')}\n`,
+    };
+  }
+
   closeLedger(ledgerId, { seat_secret = undefined } = {}) {
     if (seat_secret !== undefined) {
       this._sweepExpiredSeats(ledgerId);
@@ -2262,6 +2434,7 @@ class LedgerStore {
             status,
             blocked_by: blockedBy,
             owned_paths: ownedPaths,
+            requires_review: Boolean(raw.requires_review),
             refs: finalRefs,
             latest_note: note,
             latest_note_by_type: note !== null ? actor.type : null,
@@ -2288,6 +2461,7 @@ class LedgerStore {
             status,
             blocked_by: blockedBy,
             owned_paths: ownedPaths,
+            requires_review: Boolean(raw.requires_review),
             refs: finalRefs,
             ext: finalExt,
           };
@@ -2304,11 +2478,11 @@ class LedgerStore {
             const insertItem = this.db.prepare(
               `INSERT INTO ledger_item (
                  item_id, ledger_id, code, parent_id, position, title, description,
-                 assignee_node_id, status, blocked_by, owned_paths, refs, latest_note, latest_note_by_type,
+                 assignee_node_id, status, blocked_by, owned_paths, requires_review, refs, latest_note, latest_note_by_type,
                  latest_note_by_id, latest_note_at, ext, version,
                  created_by_type, created_by_id, created_at,
                  updated_by_type, updated_by_id, updated_at, archived_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
             );
             const insertEvent = this.db.prepare(
               `INSERT INTO ledger_event
@@ -2329,6 +2503,7 @@ class LedgerStore {
                 itemRecord.status,
                 JSON.stringify(itemRecord.blocked_by),
                 JSON.stringify(itemRecord.owned_paths),
+                itemRecord.requires_review ? 1 : 0,
                 JSON.stringify(itemRecord.refs),
                 itemRecord.latest_note,
                 itemRecord.latest_note_by_type,
@@ -2775,6 +2950,14 @@ class LedgerStore {
               eventPayload.owned_paths = normalizedPaths;
               continue;
             }
+            if (field === 'requires_review') {
+              if (typeof val !== 'boolean') {
+                throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'requires_review must be a boolean');
+              }
+              nextState.requires_review = val;
+              eventPayload.requires_review = val;
+              continue;
+            }
             if (isAtomicSelfClaim) {
               this._assertDependenciesDoneInTx(ledger_id, nextState.blocked_by);
             }
@@ -2873,6 +3056,19 @@ class LedgerStore {
           if (set.status === 'doing') {
             this._assertWipLimitInTx(ledger, nextState.assignee_node_id, item_id);
           }
+          if (set.status === 'done' && nextState.requires_review) {
+            const latestReview = this.db
+              .prepare(
+                'SELECT * FROM ledger_item_review WHERE ledger_id = ? AND item_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1'
+              )
+              .get(ledger_id, item_id);
+            if (!latestReview || latestReview.verdict !== 'approve') {
+              throw new LedgerError(
+                ERROR_CODES.ITEM_REVIEW_REQUIRED,
+                `cannot mark item "${item.code}" done: requires an independent "approve" review verdict bound to a commit SHA`
+              );
+            }
+          }
           if (set.status === 'done' || set.status === 'concern') {
             for (const col of columnsMap.values()) {
               if (col.deprecated_at === null && col.required_for_done === 1) {
@@ -2925,6 +3121,7 @@ class LedgerStore {
                         status = ?,
                         blocked_by = ?,
                         owned_paths = ?,
+                        requires_review = ?,
                         refs = ?,
                         ext = ?,
                         latest_note = ?,
@@ -2946,6 +3143,7 @@ class LedgerStore {
                 updatedItem.status,
                 JSON.stringify(updatedItem.blocked_by),
                 JSON.stringify(updatedItem.owned_paths),
+                updatedItem.requires_review ? 1 : 0,
                 JSON.stringify(updatedItem.refs),
                 JSON.stringify(updatedItem.ext),
                 updatedItem.latest_note,
@@ -3015,6 +3213,7 @@ class LedgerStore {
           status: payload.status ?? 'todo',
           blocked_by: payload.blocked_by ?? [],
           owned_paths: payload.owned_paths ?? [],
+          requires_review: Boolean(payload.requires_review),
           refs: payload.refs ?? {},
           latest_note: ev.note ?? null,
           latest_note_by_type: ev.note !== null ? ev.actor_type : null,
