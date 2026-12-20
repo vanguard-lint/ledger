@@ -111,9 +111,9 @@ Six core work groups plus `skill` (`ledger <group> --help` for flags; `--version
 
 | Group | Subcommands | Role |
 | --- | --- | --- |
-| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Ledger lifecycle, snapshots, close-quorum voting, replay, and Markdown/CSV export |
-| `ledger seat` | `join`, `renew`, `release`, `list`, `grant` | Seat leases, TTL renewal, release, roster listing, and per-node grants |
-| `ledger item` | `add`, `update` | Batch-add items and update fields, `ext`, `refs`, archive state, or notes |
+| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Ledger lifecycle (`--max-wip-per-node`, `--max-reopens`), snapshots, close-quorum voting, replay, and Markdown/CSV export |
+| `ledger seat` | `join`, `renew`, `release`, `list`, `sweep`, `grant` | Seat leases, TTL renewal, release, roster listing, append-only expired sweep, and per-node grants |
+| `ledger item` | `get`, `add`, `update` | Single-item lookup, batch-add with `owned_paths` overlap check, and field/`ext`/`refs`/note updates |
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit or deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acks |
 | `ledger watch` | *(top-level)* | Wake on new messages, `--until-items-done <codes|*>`, or ledger close |

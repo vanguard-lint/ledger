@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS ledger (
                  CHECK (max_ttl_sec BETWEEN 10 AND 86400),
   role_limits  TEXT CHECK (role_limits IS NULL OR (json_valid(role_limits) AND json_type(role_limits) = 'object')),
   close_quorum TEXT CHECK (close_quorum IS NULL OR (json_valid(close_quorum) AND json_type(close_quorum) = 'array')),
+  max_wip_per_node INTEGER CHECK (max_wip_per_node IS NULL OR max_wip_per_node >= 1),
+  max_reopens  INTEGER CHECK (max_reopens IS NULL OR max_reopens >= 0),
   status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed')),
   last_seq     INTEGER NOT NULL DEFAULT 0,
   last_item_no INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +102,8 @@ CREATE TABLE IF NOT EXISTS ledger_item (
                         CHECK (status IN ('todo','doing','done','concern','blocked')),
   blocked_by          TEXT NOT NULL DEFAULT '[]'
                         CHECK (json_valid(blocked_by) AND json_type(blocked_by) = 'array'),
+  owned_paths         TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(owned_paths) AND json_type(owned_paths) = 'array'),
   refs                TEXT NOT NULL DEFAULT '{}'
                         CHECK (json_valid(refs) AND json_type(refs) = 'object'),
   latest_note         TEXT,

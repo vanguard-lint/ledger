@@ -32,6 +32,9 @@ const ERROR_CODES = Object.freeze({
   LEDGER_NOT_READY_TO_CLOSE: 'ledger_not_ready_to_close',
   CLOSE_QUORUM_NOT_MET: 'close_quorum_not_met',
   CLOSE_VETOED: 'close_vetoed',
+  WIP_LIMIT_REACHED: 'wip_limit_reached',
+  REOPEN_LIMIT_REACHED: 'reopen_limit_reached',
+  OWNERSHIP_CONFLICT: 'ownership_conflict',
 });
 
 class LedgerError extends Error {

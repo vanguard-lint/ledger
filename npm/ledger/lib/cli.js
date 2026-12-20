@@ -28,9 +28,11 @@ const GROUP_MAP = Object.freeze({
     renew: 'renew',
     release: 'release',
     list: 'seats',
+    sweep: 'sweep-seats',
     grant: 'grant',
   }),
   item: Object.freeze({
+    get: 'get-item',
     add: 'add-items',
     update: 'update-item',
   }),
@@ -51,7 +53,7 @@ const GROUP_HELP = Object.freeze({
     '',
     'Subcommands:',
     '  room init    --db <path>',
-    '  room create  --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path|->] ',
+    '  room create  --workflow <id> --run <id> [--name main] [--project <id>] [--room-mode orchestrator|team|council] [--max-seats <n>] [--max-ttl <sec>] [--max-wip-per-node <n>] [--max-reopens <n>] [--roles <json>] [--close-quorum <json>] [--columns-json <array> | --columns-file <path|->] ',
     '  room read    --ledger <id> [--include-archived] [--include-deprecated] [--include-events] [--status <s>] [--assignee <node>]',
     '  room vote    --ledger <id> [--secret <token>] --vote approve|veto [--reason <text>]',
     '  room close   --ledger <id> [--secret <token>]',
@@ -67,13 +69,15 @@ const GROUP_HELP = Object.freeze({
     '  seat renew    --ledger <id> [--secret <token>] [--ttl <sec>]',
     '  seat release  --ledger <id> [--secret <token>] [--target <node>] [--force-actor <type:id>]',
     '  seat list     --ledger <id> [--include-released]',
+    '  seat sweep    --ledger <id>  (append-only soft-release of expired seats; preserves full history)',
     '  seat grant    --ledger <id> --node <id> [--can-add-item] [--update-scope none|assigned|all] [--can-add-column]',
     '',
   ],
   item: [
-    'ledger item — work item mutations (--json <payload> or --file <path|->)',
+    'ledger item — work item queries and mutations (--json <payload> or --file <path|->)',
     '',
     'Subcommands:',
+    '  item get     --ledger <id> --item <item_id|code> [--include-events]',
     '  item add     --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --json <array> | --file <path|->',
     '  item update  --ledger <id> [--actor <type:id>] [--secret <token>] --key <idem> [--attempt 1] --item <id> --json <obj> | --file <path|->',
     '',
@@ -248,8 +252,8 @@ function printHelp(group = null) {
       '',
       'Command groups (run "ledger <group> --help" for flags):',
       '  room   init | create | read | vote | close | replay | export',
-      '  seat   join | renew | release | list | grant',
-      '  item   add | update',
+      '  seat   join | renew | release | list | sweep | grant',
+      '  item   get | add | update',
       '  col    add | update',
       '  msg    send | inbox | ack',
       '  watch  block until messages arrive, target items finish, or ledger closes',
@@ -404,6 +408,9 @@ async function runCli(argv = process.argv) {
           room_mode: flags['room-mode'] || 'orchestrator',
           max_seats: flags['max-seats'] !== undefined ? Number(flags['max-seats']) : null,
           max_ttl_sec: flags['max-ttl'] !== undefined ? Number(flags['max-ttl']) : 1800,
+          max_wip_per_node:
+            flags['max-wip-per-node'] !== undefined ? Number(flags['max-wip-per-node']) : null,
+          max_reopens: flags['max-reopens'] !== undefined ? Number(flags['max-reopens']) : null,
           role_limits: flags.roles ? JSON.parse(flags.roles) : null,
           close_quorum: flags['close-quorum'] ? JSON.parse(flags['close-quorum']) : null,
           columns,
@@ -455,6 +462,20 @@ async function runCli(argv = process.argv) {
           include_released: Boolean(flags['include-released']),
         });
         process.stdout.write(`${JSON.stringify({ seats })}\n`);
+        return 0;
+      }
+      case 'sweep-seats': {
+        const res = store.sweepSeats(flags.ledger);
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      case 'get-item': {
+        const res = store.ledgerGetItem({
+          ledger_id: flags.ledger,
+          item: flags.item,
+          include_events: Boolean(flags['include-events']),
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
         return 0;
       }
       case 'close-vote': {

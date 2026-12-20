@@ -65,14 +65,16 @@ ledger room close --ledger <id> [--secret <lsec_...>]
 ledger room replay --ledger <id>
 ledger room export --ledger <id> --format markdown|csv [--out ledger.md]
 
-# 2. seat — leases, TTL, roster, grants
+# 2. seat — leases, TTL, roster, append-only sweep, grants
 ledger seat join --ledger <id> --node <node> --role planner|auditor|steward|worker --ttl 300
 ledger seat renew --ledger <id> --secret <lsec_...> --ttl 300
 ledger seat release --ledger <id> --secret <lsec_...> [--target <node>]
 ledger seat list --ledger <id>
+ledger seat sweep --ledger <id>
 ledger seat grant --ledger <id> --node <node> [--can-add-item] [--update-scope assigned|all] [--can-add-column]
 
-# 3. item — work items (--json <payload> or --file <path|->)
+# 3. item — work items (get single item, or mutate via --json / --file <path|->)
+ledger item get --ledger <id> --item <item_id|code> [--include-events]
 ledger item add --ledger <id> --secret <lsec_...> --key <key> --json '<items_array>'
 ledger item update --ledger <id> --secret <lsec_...> --key <key> --item <item_id> --json '<patch>'
 

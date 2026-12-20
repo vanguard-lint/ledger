@@ -24,11 +24,11 @@ const {
 } = require('./validation');
 
 const STRUCTURAL_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths',
 ]);
 
 const ALLOWED_SET_FIELDS = new Set([
-  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by',
+  'title', 'description', 'assignee_node_id', 'parent_id', 'position', 'blocked_by', 'owned_paths',
   'status', 'refs', 'ext',
 ]);
 
@@ -159,6 +159,7 @@ function parseItemRow(row) {
   return {
     ...row,
     blocked_by: row.blocked_by ? JSON.parse(row.blocked_by) : [],
+    owned_paths: row.owned_paths ? JSON.parse(row.owned_paths) : [],
     refs: JSON.parse(row.refs),
     ext: JSON.parse(row.ext),
   };
@@ -237,9 +238,18 @@ class LedgerStore {
     if (!cols.includes('close_quorum')) {
       this.db.exec('ALTER TABLE ledger ADD COLUMN close_quorum TEXT');
     }
+    if (!cols.includes('max_wip_per_node')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN max_wip_per_node INTEGER');
+    }
+    if (!cols.includes('max_reopens')) {
+      this.db.exec('ALTER TABLE ledger ADD COLUMN max_reopens INTEGER');
+    }
     const itemCols = this.db.prepare('PRAGMA table_info(ledger_item)').all().map((c) => c.name);
     if (!itemCols.includes('blocked_by')) {
       this.db.exec("ALTER TABLE ledger_item ADD COLUMN blocked_by TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!itemCols.includes('owned_paths')) {
+      this.db.exec("ALTER TABLE ledger_item ADD COLUMN owned_paths TEXT NOT NULL DEFAULT '[]'");
     }
   }
 
@@ -320,6 +330,111 @@ class LedgerStore {
       }
     }
     return normalized;
+  }
+
+  _validateOwnedPaths(raw) {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'owned_paths must be an array of path strings');
+    }
+    const out = [];
+    for (const p of raw) {
+      if (typeof p !== 'string' || !p.trim()) {
+        throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'each owned_paths entry must be a non-empty string');
+      }
+      const norm = p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      if (!out.includes(norm)) out.push(norm);
+    }
+    return out;
+  }
+
+  _ownedPathPrefix(p) {
+    return p.replace(/\/\*\*$/, '').replace(/\/\*$/, '').replace(/\/+$/, '');
+  }
+
+  _pathsOverlap(a, b) {
+    const pa = this._ownedPathPrefix(a);
+    const pb = this._ownedPathPrefix(b);
+    if (pa === '*' || pa === '**' || pb === '*' || pb === '**') return true;
+    return pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`);
+  }
+
+  _assertOwnershipDisjointInTx(ledgerId, assigneeNodeId, ownedPaths, excludeItemId = null) {
+    if (!assigneeNodeId || !Array.isArray(ownedPaths) || ownedPaths.length === 0) return;
+    const rows = this.db
+      .prepare(
+        `SELECT item_id, code, assignee_node_id, owned_paths
+           FROM ledger_item
+          WHERE ledger_id = ?
+            AND archived_at IS NULL
+            AND status != 'done'
+            AND assignee_node_id IS NOT NULL
+            AND assignee_node_id != ?`
+      )
+      .all(ledgerId, assigneeNodeId);
+    for (const r of rows) {
+      if (excludeItemId && r.item_id === excludeItemId) continue;
+      const otherPaths = r.owned_paths ? JSON.parse(r.owned_paths) : [];
+      for (const p of ownedPaths) {
+        for (const op of otherPaths) {
+          if (this._pathsOverlap(p, op)) {
+            throw new LedgerError(
+              ERROR_CODES.OWNERSHIP_CONFLICT,
+              `owned_paths "${p}" for "${assigneeNodeId}" overlaps with "${op}" owned by "${r.assignee_node_id}" (${r.code})`,
+              { conflicting_item: r.code, conflicting_assignee: r.assignee_node_id, path: p, conflicting_path: op }
+            );
+          }
+        }
+      }
+    }
+  }
+
+  _assertWipLimitInTx(ledger, assigneeNodeId, excludeItemId = null) {
+    if (ledger.max_wip_per_node === null || ledger.max_wip_per_node === undefined || !assigneeNodeId) return;
+    const rows = this.db
+      .prepare(
+        `SELECT item_id, code FROM ledger_item
+          WHERE ledger_id = ? AND archived_at IS NULL AND status = 'doing' AND assignee_node_id = ?`
+      )
+      .all(ledger.ledger_id, assigneeNodeId);
+    const active = excludeItemId ? rows.filter((r) => r.item_id !== excludeItemId) : rows;
+    if (active.length >= ledger.max_wip_per_node) {
+      throw new LedgerError(
+        ERROR_CODES.WIP_LIMIT_REACHED,
+        `node "${assigneeNodeId}" already has ${active.length}/${ledger.max_wip_per_node} active doing item(s): ${active.map((r) => r.code).join(', ')}`,
+        { node_id: assigneeNodeId, max_wip_per_node: ledger.max_wip_per_node, active_items: active.map((r) => r.code) }
+      );
+    }
+  }
+
+  _assertReopenLimitInTx(ledger, itemId) {
+    if (ledger.max_reopens === null || ledger.max_reopens === undefined) return;
+    const events = this.db
+      .prepare(
+        `SELECT type, payload FROM ledger_event
+          WHERE ledger_id = ? AND item_id = ? ORDER BY seq ASC`
+      )
+      .all(ledger.ledger_id, itemId);
+    let prevStatus = 'todo';
+    let reopens = 0;
+    for (const ev of events) {
+      const payload = JSON.parse(ev.payload);
+      if (ev.type === 'item.added' || ev.type === 'item.created') {
+        prevStatus = payload.status || 'todo';
+      } else if (ev.type === 'item.updated' && payload.status) {
+        if ((prevStatus === 'done' || prevStatus === 'concern') && payload.status === 'doing') {
+          reopens += 1;
+        }
+        prevStatus = payload.status;
+      }
+    }
+    if (reopens >= ledger.max_reopens) {
+      throw new LedgerError(
+        ERROR_CODES.REOPEN_LIMIT_REACHED,
+        `item "${itemId}" reached max_reopens limit (${reopens}/${ledger.max_reopens}) — escalate to human reviewer`,
+        { item_id: itemId, reopens, max_reopens: ledger.max_reopens }
+      );
+    }
   }
 
   _assertDependenciesDoneInTx(ledgerId, blockedBy) {
@@ -535,6 +650,8 @@ class LedgerStore {
     room_mode = 'orchestrator',
     max_seats = null,
     max_ttl_sec = 1800,
+    max_wip_per_node = null,
+    max_reopens = null,
     role_limits = null,
     close_quorum = null,
     grants = [],
@@ -551,6 +668,12 @@ class LedgerStore {
     }
     if (max_seats !== null && (!Number.isInteger(max_seats) || max_seats < 1)) {
       throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'max_seats must be null or a positive integer');
+    }
+    if (max_wip_per_node !== null && (!Number.isInteger(max_wip_per_node) || max_wip_per_node < 1)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'max_wip_per_node must be null or a positive integer');
+    }
+    if (max_reopens !== null && (!Number.isInteger(max_reopens) || max_reopens < 0)) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'max_reopens must be null or a non-negative integer');
     }
     if (!Number.isInteger(max_ttl_sec) || max_ttl_sec < 10 || max_ttl_sec > 86400) {
       throw new LedgerError(ERROR_CODES.INVALID_TTL, 'max_ttl_sec must be an integer between 10 and 86400');
@@ -596,8 +719,8 @@ class LedgerStore {
       this.db
         .prepare(
           `INSERT INTO ledger
-             (ledger_id, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, role_limits, close_quorum, status, last_seq, last_item_no, project_id, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)`
+             (ledger_id, workflow_id, run_id, name, room_mode, max_seats, max_ttl_sec, role_limits, close_quorum, max_wip_per_node, max_reopens, status, last_seq, last_item_no, project_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0, 0, ?, ?)`
         )
         .run(
           ledgerId,
@@ -609,6 +732,8 @@ class LedgerStore {
           max_ttl_sec,
           normalizedRoleLimits ? JSON.stringify(normalizedRoleLimits) : null,
           normalizedCloseQuorum ? JSON.stringify(normalizedCloseQuorum) : null,
+          max_wip_per_node,
+          max_reopens,
           project_id,
           createdAt
         );
@@ -1047,6 +1172,57 @@ class LedgerStore {
         : 'SELECT * FROM ledger_seat WHERE ledger_id = ? AND released_at IS NULL ORDER BY claimed_at ASC';
       return this.db.prepare(sql).all(ledgerId).map(sanitizeSeatRow);
     });
+  }
+
+  /**
+   * Append-only soft-release of expired seats (never deletes rows from ledger_seat).
+   */
+  sweepSeats(ledgerId) {
+    return this._withWriteTx(() => {
+      this._getLedgerOrThrow(ledgerId);
+      const beforeReleased = this.db
+        .prepare('SELECT COUNT(*) AS n FROM ledger_seat WHERE ledger_id = ? AND released_at IS NOT NULL')
+        .get(ledgerId).n;
+      this._expireStaleSeatsInTx(ledgerId, this._nowIso());
+      const afterReleased = this.db
+        .prepare('SELECT COUNT(*) AS n FROM ledger_seat WHERE ledger_id = ? AND released_at IS NOT NULL')
+        .get(ledgerId).n;
+      const activeSeats = this.db
+        .prepare('SELECT * FROM ledger_seat WHERE ledger_id = ? AND released_at IS NULL ORDER BY claimed_at ASC')
+        .all(ledgerId)
+        .map(sanitizeSeatRow);
+      return {
+        ok: true,
+        swept_count: afterReleased - beforeReleased,
+        active_seats: activeSeats,
+        released_count: afterReleased,
+      };
+    });
+  }
+
+  /**
+   * Read a single item by item_id or code (with optional item-scoped event history).
+   */
+  ledgerGetItem({ ledger_id, item, include_events = false }) {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new LedgerError(ERROR_CODES.INVALID_INPUT, 'item (item_id or code) is required');
+    }
+    this._getLedgerOrThrow(ledger_id);
+    const row = this.db
+      .prepare('SELECT * FROM ledger_item WHERE ledger_id = ? AND (item_id = ? OR code = ?)')
+      .get(ledger_id, item, item);
+    if (!row) {
+      throw new LedgerError(ERROR_CODES.ITEM_NOT_FOUND, `item not found: ${item}`);
+    }
+    const hydrated = parseItemRow(row);
+    const out = { item: hydrated };
+    if (include_events) {
+      out.events = this.db
+        .prepare('SELECT * FROM ledger_event WHERE ledger_id = ? AND item_id = ? ORDER BY seq ASC')
+        .all(ledger_id, hydrated.item_id)
+        .map((e) => ({ ...e, payload: JSON.parse(e.payload) }));
+    }
+    return out;
   }
 
   // --- Room Mailbox (ledger_message + ledger_message_ack) ---
@@ -2033,8 +2209,41 @@ class LedgerStore {
             throw new LedgerError(ERROR_CODES.INVALID_INPUT, `duplicate item code "${code}"`);
           }
           const blockedBy = this._validateBlockedBy(raw.blocked_by, itemCodes, code);
+          const ownedPaths = this._validateOwnedPaths(raw.owned_paths);
+          const assigneeNodeId = raw.assignee_node_id ?? null;
           if (status === 'doing' || status === 'done' || status === 'concern') {
             this._assertDependenciesDoneInTx(ledger_id, blockedBy);
+          }
+          if (status === 'doing') {
+            this._assertWipLimitInTx(ledger, assigneeNodeId);
+          }
+          if (status !== 'done' && ownedPaths.length > 0 && assigneeNodeId) {
+            this._assertOwnershipDisjointInTx(ledger_id, assigneeNodeId, ownedPaths);
+            // Also check against earlier items prepared in the same batch
+            for (const prev of prepared) {
+              if (
+                prev.itemRecord.status !== 'done' &&
+                prev.itemRecord.assignee_node_id &&
+                prev.itemRecord.assignee_node_id !== assigneeNodeId
+              ) {
+                for (const p of ownedPaths) {
+                  for (const op of prev.itemRecord.owned_paths) {
+                    if (this._pathsOverlap(p, op)) {
+                      throw new LedgerError(
+                        ERROR_CODES.OWNERSHIP_CONFLICT,
+                        `owned_paths "${p}" for "${assigneeNodeId}" overlaps with "${op}" owned by "${prev.itemRecord.assignee_node_id}" (${prev.itemRecord.code})`,
+                        {
+                          conflicting_item: prev.itemRecord.code,
+                          conflicting_assignee: prev.itemRecord.assignee_node_id,
+                          path: p,
+                          conflicting_path: op,
+                        }
+                      );
+                    }
+                  }
+                }
+              }
+            }
           }
           itemCodes.add(code);
 
@@ -2049,9 +2258,10 @@ class LedgerStore {
             position,
             title: raw.title,
             description,
-            assignee_node_id: raw.assignee_node_id ?? null,
+            assignee_node_id: assigneeNodeId,
             status,
             blocked_by: blockedBy,
+            owned_paths: ownedPaths,
             refs: finalRefs,
             latest_note: note,
             latest_note_by_type: note !== null ? actor.type : null,
@@ -2077,6 +2287,7 @@ class LedgerStore {
             assignee_node_id: itemRecord.assignee_node_id,
             status,
             blocked_by: blockedBy,
+            owned_paths: ownedPaths,
             refs: finalRefs,
             ext: finalExt,
           };
@@ -2093,11 +2304,11 @@ class LedgerStore {
             const insertItem = this.db.prepare(
               `INSERT INTO ledger_item (
                  item_id, ledger_id, code, parent_id, position, title, description,
-                 assignee_node_id, status, blocked_by, refs, latest_note, latest_note_by_type,
+                 assignee_node_id, status, blocked_by, owned_paths, refs, latest_note, latest_note_by_type,
                  latest_note_by_id, latest_note_at, ext, version,
                  created_by_type, created_by_id, created_at,
                  updated_by_type, updated_by_id, updated_at, archived_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL)`
             );
             const insertEvent = this.db.prepare(
               `INSERT INTO ledger_event
@@ -2117,6 +2328,7 @@ class LedgerStore {
                 itemRecord.assignee_node_id,
                 itemRecord.status,
                 JSON.stringify(itemRecord.blocked_by),
+                JSON.stringify(itemRecord.owned_paths),
                 JSON.stringify(itemRecord.refs),
                 itemRecord.latest_note,
                 itemRecord.latest_note_by_type,
@@ -2557,11 +2769,30 @@ class LedgerStore {
               eventPayload.blocked_by = normalizedDeps;
               continue;
             }
+            if (field === 'owned_paths') {
+              const normalizedPaths = this._validateOwnedPaths(val);
+              nextState.owned_paths = normalizedPaths;
+              eventPayload.owned_paths = normalizedPaths;
+              continue;
+            }
             if (isAtomicSelfClaim) {
               this._assertDependenciesDoneInTx(ledger_id, nextState.blocked_by);
             }
             nextState[field] = val;
             eventPayload[field] = val;
+          }
+          if (
+            nextState.status !== 'done' &&
+            nextState.assignee_node_id &&
+            Array.isArray(nextState.owned_paths) &&
+            nextState.owned_paths.length > 0
+          ) {
+            this._assertOwnershipDisjointInTx(
+              ledger_id,
+              nextState.assignee_node_id,
+              nextState.owned_paths,
+              item_id
+            );
           }
         }
 
@@ -2633,8 +2864,14 @@ class LedgerStore {
             );
           }
           validateStatusTransition(item.status, set.status, validatedNote);
+          if ((item.status === 'done' || item.status === 'concern') && set.status === 'doing') {
+            this._assertReopenLimitInTx(ledger, item_id);
+          }
           if (set.status === 'doing' || set.status === 'done' || set.status === 'concern') {
             this._assertDependenciesDoneInTx(ledger_id, nextState.blocked_by);
+          }
+          if (set.status === 'doing') {
+            this._assertWipLimitInTx(ledger, nextState.assignee_node_id, item_id);
           }
           if (set.status === 'done' || set.status === 'concern') {
             for (const col of columnsMap.values()) {
@@ -2687,6 +2924,7 @@ class LedgerStore {
                         assignee_node_id = ?,
                         status = ?,
                         blocked_by = ?,
+                        owned_paths = ?,
                         refs = ?,
                         ext = ?,
                         latest_note = ?,
@@ -2707,6 +2945,7 @@ class LedgerStore {
                 updatedItem.assignee_node_id,
                 updatedItem.status,
                 JSON.stringify(updatedItem.blocked_by),
+                JSON.stringify(updatedItem.owned_paths),
                 JSON.stringify(updatedItem.refs),
                 JSON.stringify(updatedItem.ext),
                 updatedItem.latest_note,
@@ -2775,6 +3014,7 @@ class LedgerStore {
           assignee_node_id: payload.assignee_node_id ?? null,
           status: payload.status ?? 'todo',
           blocked_by: payload.blocked_by ?? [],
+          owned_paths: payload.owned_paths ?? [],
           refs: payload.refs ?? {},
           latest_note: ev.note ?? null,
           latest_note_by_type: ev.note !== null ? ev.actor_type : null,

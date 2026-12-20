@@ -39,9 +39,9 @@ The CLI exposes **7 canonical command groups** (`ledger <group> --help` prints g
 
 | Group | Subcommands | Responsibility |
 | --- | --- | --- |
-| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Lifecycle, snapshots, close-quorum voting, replay verification, and Markdown/CSV export |
-| `ledger seat` | `join`, `renew`, `release`, `list`, `grant` | Seat leases, TTL renewal, release, roster listing, and per-node grants |
-| `ledger item` | `add`, `update` | Batch-add items and update fields, `ext`, `refs`, archive state, or notes |
+| `ledger room` | `init`, `create`, `read`, `vote`, `close`, `replay`, `export` | Lifecycle (`--max-wip-per-node`, `--max-reopens`), snapshots, close-quorum voting, replay verification, and Markdown/CSV export |
+| `ledger seat` | `join`, `renew`, `release`, `list`, `sweep`, `grant` | Seat leases, TTL renewal, release, roster listing, append-only expired-seat sweep (zero deletes), and per-node grants |
+| `ledger item` | `get`, `add`, `update` | Single-item lookup (`item_id` or `code`), batch-add with `owned_paths` overlap check, and field/`ext`/`refs`/note updates |
 | `ledger col` | `add`, `update` | Declare typed custom columns (max 20 active) and edit/deprecate them |
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acknowledgements |
 | `ledger watch` | *(top-level)* | Block until unread messages arrive, `--until-items-done <codes|*>` is met, the ledger closes, or `--timeout` expires |

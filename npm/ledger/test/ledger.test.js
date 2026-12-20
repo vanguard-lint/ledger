@@ -2471,3 +2471,171 @@ test('39. skill check uses ETag 304, 24h TTL throttling, CI/env opt-out, and det
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('40. ledgerGetItem (by code/id) and sweepSeats (append-only soft-release, zero rows deleted)', () => {
+  let fakeNow = Date.parse('2026-12-20T00:00:00.000Z');
+  const store = new LedgerStore(':memory:', { now: () => fakeNow });
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_sweep', run_id: 'r1', room_mode: 'team' });
+    const p1 = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'peer-1', ttl_sec: 30 });
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: p1.seat_secret,
+      idempotency_key: 'add-1',
+      items: [{ code: 'TASK-9', title: 'Single item lookup' }],
+    });
+
+    const byCode = store.ledgerGetItem({ ledger_id: ledger.ledger_id, item: 'TASK-9', include_events: true });
+    assert.equal(byCode.item.item_id, items[0].item_id);
+    assert.equal(byCode.events.length, 1);
+
+    const byId = store.ledgerGetItem({ ledger_id: ledger.ledger_id, item: items[0].item_id });
+    assert.equal(byId.item.code, 'TASK-9');
+    assert.equal(byId.events, undefined);
+
+    // Advance clock past TTL -> sweepSeats soft-releases without deleting history
+    fakeNow += 60_000;
+    const swept = store.sweepSeats(ledger.ledger_id);
+    assert.equal(swept.swept_count, 1);
+    assert.equal(swept.active_seats.length, 0);
+    assert.equal(swept.released_count, 1);
+
+    // Full history preserved in ledger_seat
+    const allSeats = store.listSeats(ledger.ledger_id, { include_released: true });
+    assert.equal(allSeats.length, 1);
+    assert.ok(allSeats[0].released_at);
+  } finally {
+    store.close();
+  }
+});
+
+test('41. engine enforces max_wip_per_node (Backpressure) and max_reopens (Stop trigger)', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_loop',
+      run_id: 'r1',
+      room_mode: 'council',
+      max_wip_per_node: 1,
+      max_reopens: 1,
+    });
+    const planner = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'planner', prefer_role: 'planner' });
+    const auditor = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'auditor', prefer_role: 'auditor' });
+    const worker = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'w1', prefer_role: 'worker', ttl_sec: 120 });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'add-2',
+      items: [
+        { code: 'T1', title: 'Task 1', assignee_node_id: 'w1' },
+        { code: 'T2', title: 'Task 2', assignee_node_id: 'w1' },
+      ],
+    });
+
+    // T1 -> doing succeeds
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: worker.seat_secret,
+      idempotency_key: 't1-doing',
+      item_id: items[0].item_id,
+      expected_version: 1,
+      set: { status: 'doing' },
+    });
+
+    // T2 -> doing blocked by max_wip_per_node = 1
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: worker.seat_secret,
+          idempotency_key: 't2-doing',
+          item_id: items[1].item_id,
+          expected_version: 1,
+          set: { status: 'doing' },
+        }),
+      (err) => err.code === ERROR_CODES.WIP_LIMIT_REACHED
+    );
+
+    // T1 -> done -> reopen #1 succeeds -> done -> reopen #2 blocked by max_reopens = 1
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: worker.seat_secret,
+      idempotency_key: 't1-done-1',
+      item_id: items[0].item_id,
+      expected_version: 2,
+      set: { status: 'done' },
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: auditor.seat_secret,
+      idempotency_key: 't1-reopen-1',
+      item_id: items[0].item_id,
+      expected_version: 3,
+      set: { status: 'doing' },
+      note: 'Round 1 citation failure',
+    });
+    store.ledgerUpdateItem({
+      ledger_id: ledger.ledger_id,
+      seat_secret: worker.seat_secret,
+      idempotency_key: 't1-done-2',
+      item_id: items[0].item_id,
+      expected_version: 4,
+      set: { status: 'done' },
+    });
+    assert.throws(
+      () =>
+        store.ledgerUpdateItem({
+          ledger_id: ledger.ledger_id,
+          seat_secret: auditor.seat_secret,
+          idempotency_key: 't1-reopen-2',
+          item_id: items[0].item_id,
+          expected_version: 5,
+          set: { status: 'doing' },
+          note: 'Round 2 failure should hit max_reopens',
+        }),
+      (err) => err.code === ERROR_CODES.REOPEN_LIMIT_REACHED
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('42. owned_paths blocks overlapping multi-writer assignments and replays with 0 mismatches', () => {
+  const store = new LedgerStore(':memory:');
+  try {
+    const ledger = store.createLedger({ workflow_id: 'wf_own', run_id: 'r1', room_mode: 'council' });
+    const planner = store.joinSeat({ ledger_id: ledger.ledger_id, node_id: 'planner', prefer_role: 'planner' });
+
+    const { items } = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'add-own-1',
+      items: [
+        { code: 'C1', title: 'Core crate', assignee_node_id: 'w-core', owned_paths: ['crates/edge-core/**'] },
+        { code: 'C2', title: 'Sync crate', assignee_node_id: 'w-sync', owned_paths: ['crates/edge-sync/**'] },
+      ],
+    });
+    assert.deepEqual(items[0].owned_paths, ['crates/edge-core/**']);
+
+    // Overlapping path for a different writer must fail with OWNERSHIP_CONFLICT
+    assert.throws(
+      () =>
+        store.ledgerAddItems({
+          ledger_id: ledger.ledger_id,
+          seat_secret: planner.seat_secret,
+          idempotency_key: 'add-own-conflict',
+          items: [
+            { code: 'C3', title: 'Overlap', assignee_node_id: 'w-authz', owned_paths: ['crates/edge-core/src/lib.rs'] },
+          ],
+        }),
+      (err) => err.code === ERROR_CODES.OWNERSHIP_CONFLICT
+    );
+
+    const replay = store.replayLedger(ledger.ledger_id);
+    assert.equal(replay.ok, true);
+    assert.equal(replay.mismatches.length, 0);
+  } finally {
+    store.close();
+  }
+});
