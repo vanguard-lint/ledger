@@ -16,6 +16,8 @@
   ·
   <a href=".vanguard/docs/principles/adversarial-evolution.md">PRINCIPLES</a>
   ·
+  <a href="ROADMAP.md">ROADMAP</a>
+  ·
   <a href="skills/ledger/SKILL.md"><strong>SKILL</strong></a>
 </p>
 
