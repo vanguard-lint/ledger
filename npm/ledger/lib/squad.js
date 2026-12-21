@@ -817,7 +817,8 @@ async function squadRunSupervisor(statePath) {
       });
     };
 
-    const child = spawn(runner.binary, args, {
+    const resolvedBinary = runner.resolveBinary ? runner.resolveBinary() : runner.binary;
+    const child = spawn(resolvedBinary, args, {
       cwd: st.worktree,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1280,7 +1281,16 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
   const now = Date.now();
   const rows = states.map((st) => {
     const live = isStateLive(st);
-    const lastOutMs = Date.parse(st.last_output_at || st.started_at || '') || now;
+    let logMtimeMs = 0;
+    if (st.log_path && fs.existsSync(st.log_path)) {
+      try {
+        logMtimeMs = fs.statSync(st.log_path).mtimeMs;
+      } catch {
+        logMtimeMs = 0;
+      }
+    }
+    const stateOutMs = Date.parse(st.last_output_at || st.started_at || '') || 0;
+    const lastOutMs = Math.max(stateOutMs, logMtimeMs) || now;
     const idleSec = Math.max(0, Math.floor((now - lastOutMs) / 1000));
     let resolvedState = st.state;
     if (live && resolvedState === 'RUNNING' && idleSec >= idleWarnSec) {

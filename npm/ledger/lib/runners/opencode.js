@@ -1,5 +1,35 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+function resolveOpencodeBinary() {
+  if (process.platform !== 'win32') return 'opencode';
+  const res = spawnSync('where.exe', ['opencode'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (res.status !== 0 || !res.stdout) return 'opencode';
+  const candidates = res.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const c of candidates) {
+    if (c.toLowerCase().endsWith('.exe') && fs.existsSync(c)) return c;
+    if (c.toLowerCase().endsWith('.cmd') && fs.existsSync(c)) {
+      try {
+        const body = fs.readFileSync(c, 'utf8');
+        const m = body.match(/"%dp0%\\([^"]+\.exe)"/i);
+        if (m) {
+          const resolved = path.join(path.dirname(c), m[1]);
+          if (fs.existsSync(resolved)) return resolved;
+        }
+      } catch {
+        // continue
+      }
+    }
+  }
+  return candidates[0] || 'opencode';
+}
+
 function extractTextFromJsonEvent(obj) {
   if (!obj || typeof obj !== 'object') return null;
   const kind = obj.type || obj.event || 'event';
@@ -27,11 +57,21 @@ function extractTextFromJsonEvent(obj) {
 module.exports = {
   name: 'opencode',
   binary: 'opencode',
-  buildArgs({ model, promptText, outputFormat }) {
+  resolveBinary: resolveOpencodeBinary,
+  buildArgs({ model, promptFile, promptText, outputFormat }) {
+    const args = ['run', '--auto'];
     if (outputFormat === 'text') {
-      return ['run', '--print-logs', '-m', model, promptText];
+      args.push('--print-logs');
+    } else {
+      args.push('--format', 'json');
     }
-    return ['run', '--format', 'json', '-m', model, promptText];
+    args.push('-m', model);
+    if (promptFile) {
+      args.push('--file', promptFile, 'Follow all instructions in the attached prompt file.');
+    } else {
+      args.push(promptText);
+    }
+    return args;
   },
   parseLine(line) {
     const trimmed = String(line || '').trim();
