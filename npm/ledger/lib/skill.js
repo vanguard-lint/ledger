@@ -497,6 +497,8 @@ module.exports = {
   CHECK_TTL_MS,
   sha256Hex,
   resolveInstallDirs,
+  getBundledSkillPayload,
+  readLocalMeta,
   printSkill,
   checkSkillUpdate,
   maybePrintSkillUpdateNotice,

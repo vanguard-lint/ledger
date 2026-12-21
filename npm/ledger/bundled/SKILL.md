@@ -7,7 +7,7 @@ description: Event-sourced SQLite work ledger for coordinating multi-agent workf
 
 ## What it is
 
-Ledger replaces ad-hoc markdown task lists with a 10-table event-sourced SQLite store (`ledger`, `ledger_grant`, `ledger_seat`, `ledger_column`, `ledger_item`, `ledger_request`, `ledger_event`, `ledger_message`, `ledger_message_ack`, `ledger_close_vote`). Agents interact through **7 CLI command groups** (`room`, `seat`, `item`, `col`, `msg`, `watch`, `skill`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
+Ledger replaces ad-hoc markdown task lists with a 10-table event-sourced SQLite store (`ledger`, `ledger_grant`, `ledger_seat`, `ledger_column`, `ledger_item`, `ledger_request`, `ledger_event`, `ledger_message`, `ledger_message_ack`, `ledger_close_vote`, `ledger_item_review`). Agents interact through **8 CLI command groups** (`room`, `seat`, `item`, `col`, `msg`, `watch`, `skill`, `squad`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
 
 ## Roles and Room Modes
 
@@ -96,4 +96,16 @@ ledger skill [--principles]
 ledger skill check [--global]
 ledger skill install [--global] [--agents auto|all|agents|claude|gemini]
 ledger skill update [--global]
+
+# 8. squad — detached opencode runner, ledger governance, and log-search agent memory
+ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief "<txt>"]
+ledger squad status --ledger <id> [--seat <node>] [--format table|json]
+ledger squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]
+ledger squad report --ledger <id> --seat <node> [--run <run_id>] [--json]
+ledger squad log    describe [--type <T>] [--cursor <c>]
+ledger squad log    search   --query "<FTS5>" [--type <T>] [--limit <n>]
+ledger squad log    query    --sql "SELECT ... FROM events ..."
+ledger squad log    append   --type <T> --data '<json>' [--ledger <id>] [--seat <node>]
+ledger squad stop   --ledger <id> --seat <node> [--release-seat]
+ledger squad resume --ledger <id> --seat <node> [--clean-reset] [--brief "<txt>"]
 ```

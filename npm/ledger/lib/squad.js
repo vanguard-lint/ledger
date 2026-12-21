@@ -1,0 +1,1576 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const { LedgerStore } = require('./store');
+const { generateUlid } = require('./ulid');
+const { ERROR_CODES, LedgerError } = require('./validation');
+const { getBundledSkillPayload, installSkill, readLocalMeta } = require('./skill');
+const { getRunner } = require('./runners');
+const {
+  openLogJournal,
+  createLogSearch,
+  redactSecrets,
+  redactDeep,
+  syncLedgerToJournal,
+  toolDescriptions,
+} = require('./log-search');
+const {
+  stripAnsi,
+  validateReportPath,
+  readReportFile,
+  composePrompt,
+  composeRearmPrompt,
+} = require('./squad-report');
+
+const ROOM_SCOPED_ROLES = new Set(['leader', 'observer', 'planner']);
+const REVIEW_ROLES = new Set(['reviewer', 'auditor']);
+
+function squadDirs(dbPath) {
+  const absDb = path.resolve(dbPath);
+  const ledgerDir = path.dirname(absDb);
+  const root = path.join(ledgerDir, 'squad');
+  return {
+    dbPath: absDb,
+    root,
+    eventsDbPath: path.join(root, 'events.sqlite'),
+    stateDir: path.join(root, 'state'),
+    secretsDir: path.join(root, 'secrets'),
+    promptsDir: path.join(root, 'prompts'),
+    reportsDir: path.join(root, 'reports'),
+    logsDir: path.join(root, 'logs'),
+  };
+}
+
+function ensureSquadDirs(dirs) {
+  for (const d of [
+    dirs.root,
+    dirs.stateDir,
+    dirs.secretsDir,
+    dirs.promptsDir,
+    dirs.reportsDir,
+    dirs.logsDir,
+  ]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const payload = JSON.stringify(data, null, 2) + '\n';
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmp, payload, 'utf8');
+  for (let i = 0; i < 6; i++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && i < 5) {
+        const until = Date.now() + 15 * (i + 1);
+        while (Date.now() < until) {
+          // brief sync wait for Windows file lock release
+        }
+        continue;
+      }
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore
+      }
+      fs.writeFileSync(filePath, payload, 'utf8');
+      return;
+    }
+  }
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function killProcessTree(pid, pgid, graceMs = 5000) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  if (!isPidAlive(pid)) return false;
+
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    return true;
+  }
+
+  const target = Number.isInteger(pgid) && pgid > 1 && pgid !== process.pid ? -pgid : pid;
+  try {
+    process.kill(target, 'SIGTERM');
+  } catch {
+    // ignore if already exited
+  }
+  const deadline = Date.now() + Math.max(100, graceMs);
+  while (Date.now() < deadline && isPidAlive(pid)) {
+    await sleep(100);
+  }
+  if (isPidAlive(pid)) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+  return true;
+}
+
+function runGit(worktree, args) {
+  const res = spawnSync('git', ['-C', worktree, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return {
+    ok: res.status === 0,
+    stdout: (res.stdout || '').trim(),
+    stderr: (res.stderr || '').trim(),
+  };
+}
+
+function getGitInfo(worktree) {
+  const inside = runGit(worktree, ['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.stdout !== 'true') {
+    return { isRepo: false, branch: null, headSha: null, dirtyFiles: [] };
+  }
+  const branch = runGit(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout || null;
+  const headSha = runGit(worktree, ['rev-parse', '--short', 'HEAD']).stdout || null;
+  const statusOut = runGit(worktree, ['status', '--porcelain']).stdout;
+  const dirtyFiles = statusOut
+    ? statusOut
+        .split(/\r?\n/)
+        .map((l) => l.slice(3).trim())
+        .filter(Boolean)
+    : [];
+  return { isRepo: true, branch, headSha, dirtyFiles };
+}
+
+function getChangedFilesSince(worktree, baseSha) {
+  const changed = new Set();
+  if (baseSha) {
+    const diff = runGit(worktree, ['diff', '--name-only', `${baseSha}..HEAD`]);
+    if (diff.ok && diff.stdout) {
+      for (const f of diff.stdout.split(/\r?\n/).filter(Boolean)) changed.add(f.trim());
+    }
+  }
+  const wt = getGitInfo(worktree);
+  for (const f of wt.dirtyFiles) changed.add(f);
+  return [...changed];
+}
+
+function normRelPath(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/\*\*$/, '')
+    .replace(/\/+$/, '');
+}
+
+function pathMatchesOwned(filePath, ownedPaths) {
+  if (!ownedPaths || ownedPaths.length === 0) return true;
+  const f = normRelPath(filePath);
+  for (const raw of ownedPaths) {
+    const o = normRelPath(raw);
+    if (!o) continue;
+    if (f === o || f.startsWith(`${o}/`)) return true;
+  }
+  return false;
+}
+
+function ownedPathsOverlap(pathsA, pathsB) {
+  if (!pathsA || !pathsA.length || !pathsB || !pathsB.length) return false;
+  for (const a of pathsA) {
+    for (const b of pathsB) {
+      if (pathMatchesOwned(a, [b]) || pathMatchesOwned(b, [a])) return true;
+    }
+  }
+  return false;
+}
+
+function parseEnvFile(envFilePath) {
+  if (!envFilePath) return {};
+  const abs = path.resolve(envFilePath);
+  if (!fs.existsSync(abs)) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `env file not found: ${abs}`);
+  }
+  const out = {};
+  const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function checkBinaryAvailable(binary) {
+  if (path.isAbsolute(binary)) return fs.existsSync(binary);
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  const res = spawnSync(cmd, [binary], { stdio: 'ignore' });
+  return res.status === 0;
+}
+
+async function ensureLedgerSkill({ worktree, mode = 'auto', homeDir = os.homedir() }) {
+  const m = String(mode || 'auto').toLowerCase();
+  if (m === 'off') return { source: 'off', fallbackText: null };
+
+  const projectSkill = path.join(worktree, '.agents', 'skills', 'ledger', 'SKILL.md');
+  if (fs.existsSync(projectSkill)) {
+    return { source: 'project', fallbackText: null };
+  }
+
+  const bundled = getBundledSkillPayload();
+  if (m !== 'prompt') {
+    const userDir = path.join(homeDir, '.agents', 'skills', 'ledger');
+    const userSkill = path.join(userDir, 'SKILL.md');
+    const meta = readLocalMeta(userDir);
+    if (fs.existsSync(userSkill) && meta && meta.skill_digest === bundled.skill_digest) {
+      return { source: 'user_existing', fallbackText: null };
+    }
+    try {
+      await installSkill({
+        globalScope: true,
+        agents: 'agents',
+        source: 'bundled',
+        homeDir,
+      });
+      return { source: 'user_installed', fallbackText: null };
+    } catch {
+      // Fallback to Layer 5 prompt injection if $HOME is read-only
+    }
+  }
+
+  const compact = [
+    'Key `ledger` CLI commands:',
+    '- `ledger room summary --ledger <id>`',
+    '- `ledger item get --ledger <id> --item <code>`',
+    '- `ledger item update --ledger <id> --secret "$LEDGER_SEAT_SECRET" --key <idem> --item <code> --json \'{"status":"doing","note":"..."}\'`',
+    '- `ledger msg send --ledger <id> --secret "$LEDGER_SEAT_SECRET" --to leader --kind decision --item <code> --body "..."`',
+    '- `ledger squad log search --query "<FTS5>"` / `describe` / `query` / `append`',
+  ].join('\n');
+  return { source: 'prompt_injected', fallbackText: compact };
+}
+
+function appendJournalEvent(dirs, event) {
+  const journal = openLogJournal(dirs.eventsDbPath);
+  try {
+    return journal.append(redactDeep(event), { recordedAt: Date.now() });
+  } finally {
+    journal.close();
+  }
+}
+
+function syncMemoryFromLedger(dirs) {
+  const journal = openLogJournal(dirs.eventsDbPath);
+  try {
+    return syncLedgerToJournal(journal, dirs.dbPath);
+  } finally {
+    journal.close();
+  }
+}
+
+function listAllStates(dirs, ledgerId) {
+  if (!fs.existsSync(dirs.stateDir)) return [];
+  const files = fs.readdirSync(dirs.stateDir).filter((f) => f.endsWith('.json'));
+  const states = [];
+  for (const f of files) {
+    const st = readJsonSafe(path.join(dirs.stateDir, f));
+    if (!st) continue;
+    if (ledgerId && st.ledger_id !== ledgerId) continue;
+    states.push(st);
+  }
+  return states;
+}
+
+function isStateLive(st) {
+  if (!st) return false;
+  if (st.state !== 'RUNNING' && st.state !== 'IDLE_WARN' && st.state !== 'REARMING') {
+    return false;
+  }
+  return isPidAlive(st.worker_pid) || isPidAlive(st.supervisor_pid);
+}
+
+function resolveItem(store, ledgerId, itemRef) {
+  const snap = store.ledgerRead({ ledger_id: ledgerId, include_archived: false });
+  const item = snap.items.find((it) => it.code === itemRef || it.item_id === itemRef);
+  if (!item) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `item not found in ledger ${ledgerId}: ${itemRef}`);
+  }
+  return { snap, item };
+}
+
+async function squadSpawn(opts) {
+  const {
+    dbPath,
+    ledgerId,
+    seat,
+    worktree,
+    model,
+    runnerName = 'opencode',
+    role = 'worker',
+    ttlSec = 1800,
+    itemRef = null,
+    brief = '',
+    promptFile = null,
+    envFile = null,
+    requireEnv = [],
+    fallbackModels = [],
+    maxRetries = 2,
+    maxRearms = 2,
+    ensureSkill = 'auto',
+    idleMaxSec = 900,
+    maxRuntimeSec = 3600,
+    isolatedTarget = false,
+    releaseSeatOnExit = false,
+    outputFormat = 'json',
+    homeDir = os.homedir(),
+    binPath = path.resolve(__dirname, '..', 'bin', 'ledger.js'),
+  } = opts;
+
+  if (!ledgerId) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--ledger is required');
+  if (!seat) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--seat is required');
+  if (!worktree) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--worktree is required');
+  if (!model) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--model is required');
+
+  const absWorktree = path.resolve(worktree);
+  if (!fs.existsSync(absWorktree)) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `worktree does not exist: ${absWorktree}`);
+  }
+  const git = getGitInfo(absWorktree);
+  if (!git.isRepo) {
+    throw new LedgerError(ERROR_CODES.INVALID_INPUT, `not a git worktree: ${absWorktree}`);
+  }
+
+  const runner = getRunner(runnerName);
+  if (!checkBinaryAvailable(runner.binary)) {
+    throw new LedgerError(
+      ERROR_CODES.INVALID_INPUT,
+      `runner binary "${runner.binary}" is not executable in PATH`
+    );
+  }
+
+  // Validate --env-file & --require-env fail-closed
+  const envFromFile = parseEnvFile(envFile);
+  for (const key of requireEnv) {
+    const val = envFromFile[key] ?? process.env[key];
+    if (!val || !String(val).trim()) {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `required environment variable missing or empty: ${key}`
+      );
+    }
+  }
+
+  const dirs = squadDirs(dbPath);
+  ensureSquadDirs(dirs);
+
+  // Check worktree exclusivity
+  const existingStates = listAllStates(dirs, ledgerId);
+  for (const st of existingStates) {
+    if (st.seat !== seat && isStateLive(st) && path.resolve(st.worktree) === absWorktree) {
+      throw new LedgerError(
+        ERROR_CODES.CONFLICT,
+        `worktree ${absWorktree} is already owned by live seat "${st.seat}"`
+      );
+    }
+    if (st.seat === seat && isStateLive(st)) {
+      throw new LedgerError(
+        ERROR_CODES.CONFLICT,
+        `seat "${seat}" already has a live worker (pid=${st.worker_pid || st.supervisor_pid})`
+      );
+    }
+  }
+
+  // Open LedgerStore & enforce 6 ledger.db bindings
+  const store = new LedgerStore(dirs.dbPath);
+  let seatSecret;
+  let seatRecord;
+  let boundItem = null;
+  let requiredColumns = [];
+  let unreadMessages = [];
+  let roomSummaryText = '';
+
+  try {
+    const snap = store.ledgerRead({ ledger_id: ledgerId, include_archived: false });
+    if (snap.ledger.status !== 'open') {
+      throw new LedgerError(
+        ERROR_CODES.LEDGER_CLOSED,
+        `cannot spawn squad seat: ledger ${ledgerId} is closed`
+      );
+    }
+
+    const isRoomScoped = ROOM_SCOPED_ROLES.has(role);
+    if (!isRoomScoped && !itemRef) {
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `--item is required for execution role "${role}" (only leader/observer may spawn at room scope)`
+      );
+    }
+
+    if (itemRef) {
+      const resolved = resolveItem(store, ledgerId, itemRef);
+      boundItem = resolved.item;
+      if (boundItem.status === 'done') {
+        throw new LedgerError(
+          ERROR_CODES.CONFLICT,
+          `item ${boundItem.code} is already done; cannot spawn worker`
+        );
+      }
+
+      // Check blocked_by
+      const blockers = Array.isArray(boundItem.blocked_by) ? boundItem.blocked_by : [];
+      const unmet = [];
+      for (const b of blockers) {
+        const target = snap.items.find((it) => it.code === b || it.item_id === b);
+        if (!target || target.status !== 'done') unmet.push(b);
+      }
+      if (unmet.length > 0) {
+        throw new LedgerError(
+          ERROR_CODES.CONFLICT,
+          `item ${boundItem.code} is blocked by unfinished item(s): ${unmet.join(', ')}`
+        );
+      }
+
+      if (REVIEW_ROLES.has(role)) {
+        if (boundItem.assignee_node_id && boundItem.assignee_node_id === seat) {
+          throw new LedgerError(
+            ERROR_CODES.FORBIDDEN,
+            `self-review forbidden: seat "${seat}" is the assignee of ${boundItem.code}`
+          );
+        }
+      } else {
+        if (boundItem.assignee_node_id && boundItem.assignee_node_id !== seat) {
+          throw new LedgerError(
+            ERROR_CODES.CONFLICT,
+            `item ${boundItem.code} is assigned to "${boundItem.assignee_node_id}", not "${seat}"`
+          );
+        }
+        // Check max_wip_per_node
+        if (snap.ledger.max_wip_per_node) {
+          const doingCount = snap.items.filter(
+            (it) =>
+              it.assignee_node_id === seat &&
+              it.status === 'doing' &&
+              it.item_id !== boundItem.item_id
+          ).length;
+          if (doingCount >= snap.ledger.max_wip_per_node) {
+            throw new LedgerError(
+              ERROR_CODES.CONFLICT,
+              `seat "${seat}" reached max_wip_per_node (${snap.ledger.max_wip_per_node})`
+            );
+          }
+        }
+        // Check owned_paths overlap with other RUNNING seats
+        const itemPaths = Array.isArray(boundItem.owned_paths) ? boundItem.owned_paths : [];
+        if (itemPaths.length > 0) {
+          for (const st of existingStates) {
+            if (st.seat === seat || !isStateLive(st)) continue;
+            if (ownedPathsOverlap(itemPaths, st.owned_paths || [])) {
+              throw new LedgerError(
+                ERROR_CODES.CONFLICT,
+                `owned_paths overlap between ${boundItem.code} and live seat "${st.seat}"`
+              );
+            }
+          }
+        }
+      }
+
+      requiredColumns = (snap.columns || [])
+        .filter((c) => !c.deprecated_at && c.required_for_done)
+        .map((c) => c.key);
+    }
+
+    // Seat join or reuse (map squad role -> ledger room_mode role cleanly)
+    const seatPreferRole =
+      snap.ledger.room_mode === 'council'
+        ? role
+        : snap.ledger.room_mode === 'team'
+          ? 'worker'
+          : role === 'leader'
+            ? 'leader'
+            : 'worker';
+    const secretFile = path.join(dirs.secretsDir, `${seat}.secret`);
+    const activeSeats = store.listSeats(ledgerId, { include_released: false });
+    const activeSeat = activeSeats.find((s) => s.node_id === seat);
+    if (activeSeat && fs.existsSync(secretFile)) {
+      seatSecret = fs.readFileSync(secretFile, 'utf8').trim();
+      seatRecord = activeSeat;
+      try {
+        store.renewSeat({ ledger_id: ledgerId, seat_secret: seatSecret, ttl_sec: ttlSec });
+      } catch {
+        const joined = store.joinSeat({
+          ledger_id: ledgerId,
+          node_id: seat,
+          prefer_role: seatPreferRole,
+          ttl_sec: ttlSec,
+        });
+        seatSecret = joined.seat_secret;
+        seatRecord = joined;
+        fs.writeFileSync(secretFile, seatSecret, { mode: 0o600 });
+      }
+    } else {
+      const joined = store.joinSeat({
+        ledger_id: ledgerId,
+        node_id: seat,
+        prefer_role: seatPreferRole,
+        ttl_sec: ttlSec,
+      });
+      seatSecret = joined.seat_secret;
+      seatRecord = joined;
+      fs.writeFileSync(secretFile, seatSecret, { mode: 0o600 });
+    }
+
+    // Auto-claim item if unassigned or todo (for non-reviewer execution roles)
+    if (boundItem && !REVIEW_ROLES.has(role) && (!boundItem.assignee_node_id || boundItem.status === 'todo')) {
+      const setObj = {};
+      if (!boundItem.assignee_node_id) setObj.assignee_node_id = seat;
+      if (boundItem.status === 'todo') setObj.status = 'doing';
+      const updated = store.ledgerUpdateItem({
+        ledger_id: ledgerId,
+        actor: { type: 'system', id: 'squad' },
+        idempotency_key: `squad-claim-${seat}-${boundItem.code}-${Date.now()}`,
+        item_id: boundItem.item_id,
+        expected_version: boundItem.version,
+        set: setObj,
+        note: `claimed by squad spawn (${seat})`,
+      });
+      boundItem = updated.item;
+    }
+
+    // Unread inbox messages for this seat or item
+    const inbox = store.readInbox({
+      ledger_id: ledgerId,
+      node_id: seat,
+      include_acked: false,
+      limit: 20,
+    });
+    unreadMessages = (inbox.messages || []).filter(
+      (m) =>
+        m.to_node_id === seat ||
+        m.to_node_id === '*' ||
+        (boundItem && m.item_id === boundItem.item_id)
+    );
+
+    const summary = store.summarizeRoom({ ledger_id: ledgerId, stalled_mins: 30 });
+    roomSummaryText = `Items: ${JSON.stringify(summary.counts || {})} | Active seats: ${(summary.seats || []).length}`;
+  } finally {
+    store.close();
+  }
+
+  // Skill preflight (zero repo pollution)
+  const skillPreflight = await ensureLedgerSkill({ worktree: absWorktree, mode: ensureSkill, homeDir });
+
+  // Compose prompt
+  let briefText = brief;
+  if (promptFile) {
+    briefText = fs.readFileSync(path.resolve(promptFile), 'utf8');
+  }
+
+  const runId = `r_${generateUlid()}`;
+  const reportPath = validateReportPath(
+    path.join(dirs.reportsDir, `${seat}--${runId}.md`),
+    dirs.reportsDir
+  );
+  const promptPath = path.join(dirs.promptsDir, `${seat}--${runId}-a1.md`);
+  const logPath = path.join(dirs.logsDir, `${seat}.log`);
+  const statePath = path.join(dirs.stateDir, `${seat}.json`);
+
+  const promptContent = composePrompt({
+    ledgerId,
+    seat,
+    role,
+    runId,
+    worktree: absWorktree,
+    branch: git.branch,
+    headSha: git.headSha,
+    dbPath: dirs.dbPath,
+    eventsDbPath: dirs.eventsDbPath,
+    reportPath,
+    brief: briefText,
+    item: boundItem,
+    requiredColumns,
+    ownedPaths: boundItem ? boundItem.owned_paths || [] : [],
+    unreadMessages,
+    roomSummary: roomSummaryText,
+    resumeHandoff: opts.resumeHandoff || null,
+    skillFallbackText: skillPreflight.fallbackText,
+  });
+  fs.writeFileSync(promptPath, promptContent, 'utf8');
+
+  // Sync ledger.db -> events.sqlite + record SquadSpawned
+  syncMemoryFromLedger(dirs);
+  appendJournalEvent(dirs, {
+    type: 'SquadSpawned',
+    ledger_id: ledgerId,
+    seat,
+    role,
+    run_id: runId,
+    model,
+    runner: runner.name,
+    worktree: absWorktree,
+    branch: git.branch,
+    head_sha: git.headSha,
+    item_code: boundItem ? boundItem.code : null,
+    item_id: boundItem ? boundItem.item_id : null,
+    skill_source: skillPreflight.source,
+  });
+
+  const initialState = {
+    ledger_id: ledgerId,
+    seat,
+    seat_id: seatRecord ? seatRecord.seat_id : null,
+    role,
+    run_id: runId,
+    runner: runner.name,
+    output_format: outputFormat,
+    model,
+    fallback_models: fallbackModels,
+    max_retries: Number(maxRetries) || 0,
+    max_rearms: Number(maxRearms) || 0,
+    ttl_sec: Number(ttlSec) || 1800,
+    idle_max_sec: Number(idleMaxSec) || 900,
+    max_runtime_sec: Number(maxRuntimeSec) || 3600,
+    isolated_target: Boolean(isolatedTarget),
+    release_seat_on_exit: Boolean(releaseSeatOnExit),
+    env_file: envFile ? path.resolve(envFile) : null,
+    worktree: absWorktree,
+    branch: git.branch,
+    base_sha: git.headSha,
+    head_sha: git.headSha,
+    item_id: boundItem ? boundItem.item_id : null,
+    item_code: boundItem ? boundItem.code : null,
+    owned_paths: boundItem ? boundItem.owned_paths || [] : [],
+    requires_review: boundItem ? Boolean(boundItem.requires_review) : false,
+    required_columns: requiredColumns,
+    db_path: dirs.dbPath,
+    events_db_path: dirs.eventsDbPath,
+    prompt_path: promptPath,
+    brief_text: briefText,
+    report_path: reportPath,
+    log_path: logPath,
+    state_path: statePath,
+    skill_source: skillPreflight.source,
+    state: 'RUNNING',
+    supervisor_pid: null,
+    worker_pid: null,
+    worker_pgid: null,
+    attempt: 0,
+    rearm_count: 0,
+    rearms: [],
+    started_at: new Date().toISOString(),
+    last_output_at: new Date().toISOString(),
+    ended_at: null,
+    exit_code: null,
+    signal: null,
+    failure_class: null,
+    report_status: null,
+    report_verdict: null,
+    report_sha256: null,
+    dirty_files: git.dirtyFiles,
+    out_of_scope_files: [],
+  };
+  writeJsonAtomic(statePath, initialState);
+
+  // Launch detached supervisor `_run`
+  const child = spawn(process.execPath, [binPath, 'squad', '_run', '--state', statePath], {
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+    windowsHide: true,
+  });
+  child.unref();
+
+  // Wait up to 2s for supervisor to record PID or finish fast mock run
+  const deadline = Date.now() + 2000;
+  let latest = initialState;
+  while (Date.now() < deadline) {
+    latest = readJsonSafe(statePath) || latest;
+    if (latest.worker_pid || latest.ended_at) break;
+    await sleep(25);
+  }
+
+  return {
+    ok: true,
+    seat,
+    role,
+    run_id: runId,
+    item: boundItem ? boundItem.code : null,
+    supervisor_pid: latest.supervisor_pid || child.pid,
+    pid: latest.worker_pid,
+    pgid: latest.worker_pgid,
+    state: latest.state,
+    skill_source: skillPreflight.source,
+    log_path: logPath,
+    report_path: reportPath,
+    state_path: statePath,
+  };
+}
+
+/**
+ * Internal detached supervisor (`ledger squad _run --state <path>`).
+ * Streams stdout/stderr through an in-process pipe collector (zero shell
+ * redirection), renews seat TTL while active, retries transient model errors,
+ * verifies report + owned_paths + required_for_done, and runs bounded re-arms.
+ */
+async function squadRunSupervisor(statePath) {
+  let st = readJsonSafe(statePath);
+  if (!st) throw new Error(`squad state not found: ${statePath}`);
+  const dirs = squadDirs(st.db_path);
+  const runner = getRunner(st.runner);
+  const secretFile = path.join(dirs.secretsDir, `${st.seat}.secret`);
+  const seatSecret = fs.existsSync(secretFile) ? fs.readFileSync(secretFile, 'utf8').trim() : '';
+  const envFromFile = st.env_file ? parseEnvFile(st.env_file) : {};
+
+  st.supervisor_pid = process.pid;
+  writeJsonAtomic(statePath, st);
+
+  const modelsToTry = [st.model, ...(st.fallback_models || [])];
+  let modelIdx = 0;
+  let retryCount = 0;
+  let currentPromptPath = st.prompt_path;
+  let chunkSeq = 0;
+  const runStartMs = Date.now();
+  const heartbeatIntervalMs = Number(process.env.LEDGER_SQUAD_HEARTBEAT_MS) ||
+    Math.min(Math.max(1000, Math.floor((st.ttl_sec * 1000) / 2)), 300000);
+  const retryBackoffBaseMs = Number(process.env.LEDGER_SQUAD_RETRY_BACKOFF_MS) || 15000;
+
+  while (true) {
+    st.attempt += 1;
+    const activeModel = modelsToTry[Math.min(modelIdx, modelsToTry.length - 1)];
+    const promptText = fs.readFileSync(currentPromptPath, 'utf8');
+    const args = runner.buildArgs({
+      model: activeModel,
+      promptText,
+      promptFile: currentPromptPath,
+      outputFormat: st.output_format,
+    });
+
+    const childEnv = {
+      ...process.env,
+      ...envFromFile,
+      LEDGER_SEAT_SECRET: seatSecret,
+      LEDGER_REPORT_PATH: st.report_path,
+      LEDGER_EVENTS_DB: st.events_db_path,
+      LEDGER_DB: st.db_path,
+      LEDGER_ID: st.ledger_id,
+      LEDGER_SEAT: st.seat,
+      LEDGER_ITEM: st.item_code || '',
+    };
+    if (st.isolated_target) {
+      childEnv.CARGO_TARGET_DIR = path.join(dirs.root, 'targets', st.seat);
+    }
+
+    const logStream = fs.createWriteStream(st.log_path, { flags: 'a' });
+    let lastOutputMs = Date.now();
+    let tailBuf = '';
+    let plainBuf = '';
+    let killedByGuard = null;
+
+    const flushPlainChunk = (streamName) => {
+      if (!plainBuf) return;
+      const clean = redactSecrets(stripAnsi(plainBuf)).slice(0, 16384);
+      plainBuf = '';
+      if (!clean.trim()) return;
+      chunkSeq += 1;
+      appendJournalEvent(dirs, {
+        type: 'TurnOutput',
+        ledger_id: st.ledger_id,
+        seat: st.seat,
+        item_code: st.item_code,
+        run_id: st.run_id,
+        attempt: st.attempt,
+        stream: streamName,
+        chunk_seq: chunkSeq,
+        text: clean,
+      });
+    };
+
+    const child = spawn(runner.binary, args, {
+      cwd: st.worktree,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
+      windowsHide: true,
+    });
+
+    st.worker_pid = child.pid;
+    st.worker_pgid = child.pid;
+    st.model = activeModel;
+    st.state = st.rearm_count > 0 ? 'REARMING' : 'RUNNING';
+    st.last_output_at = new Date(lastOutputMs).toISOString();
+    writeJsonAtomic(statePath, st);
+
+    let lineRemainder = '';
+    const handleChunk = (streamName, chunk) => {
+      const str = chunk.toString('utf8');
+      lastOutputMs = Date.now();
+      logStream.write(str);
+      tailBuf = (tailBuf + str).slice(-8192);
+
+      // Parse NDJSON if runner emits structured lines; else accumulate plain text
+      lineRemainder += str;
+      const lines = lineRemainder.split(/\r?\n/);
+      lineRemainder = lines.pop() || '';
+      for (const line of lines) {
+        const parsed = runner.parseLine ? runner.parseLine(line) : null;
+        if (parsed && parsed.text) {
+          chunkSeq += 1;
+          appendJournalEvent(dirs, {
+            type: 'TurnOutput',
+            ledger_id: st.ledger_id,
+            seat: st.seat,
+            item_code: st.item_code,
+            run_id: st.run_id,
+            attempt: st.attempt,
+            stream: streamName,
+            kind: parsed.kind,
+            chunk_seq: chunkSeq,
+            text: redactSecrets(stripAnsi(parsed.text)).slice(0, 16384),
+          });
+        } else if (line.trim()) {
+          plainBuf += `${line}\n`;
+          if (Buffer.byteLength(plainBuf, 'utf8') >= 16384) {
+            flushPlainChunk(streamName);
+          }
+        }
+      }
+    };
+
+    child.stdout.on('data', (c) => handleChunk('stdout', c));
+    child.stderr.on('data', (c) => handleChunk('stderr', c));
+
+    const flushTimer = setInterval(() => flushPlainChunk('mixed'), 5000);
+    const heartbeatTimer = setInterval(async () => {
+      const now = Date.now();
+      const idleMs = now - lastOutputMs;
+      const runtimeMs = now - runStartMs;
+      st.last_output_at = new Date(lastOutputMs).toISOString();
+
+      if (idleMs >= st.idle_max_sec * 1000) {
+        killedByGuard = 'STALLED';
+        await killProcessTree(child.pid, child.pid, 2000);
+        return;
+      }
+      if (runtimeMs >= st.max_runtime_sec * 1000) {
+        killedByGuard = 'TIMED_OUT';
+        await killProcessTree(child.pid, child.pid, 2000);
+        return;
+      }
+      // Renew seat ONLY while output has advanced within idle_max_sec
+      if (seatSecret) {
+        try {
+          const store = new LedgerStore(dirs.dbPath);
+          try {
+            store.renewSeat({
+              ledger_id: st.ledger_id,
+              seat_secret: seatSecret,
+              ttl_sec: st.ttl_sec,
+            });
+          } finally {
+            store.close();
+          }
+        } catch {
+          // ignore transient renew errors
+        }
+      }
+      writeJsonAtomic(statePath, st);
+    }, heartbeatIntervalMs);
+
+    const exitInfo = await new Promise((resolve) => {
+      child.on('error', (err) => resolve({ code: 1, signal: null, spawnError: err.message }));
+      child.on('close', (code, signal) => resolve({ code, signal, spawnError: null }));
+    });
+
+    clearInterval(flushTimer);
+    clearInterval(heartbeatTimer);
+    if (lineRemainder.trim()) {
+      plainBuf += `${lineRemainder}\n`;
+      lineRemainder = '';
+    }
+    flushPlainChunk('mixed');
+    await new Promise((resolve) => logStream.end(resolve));
+
+    const gitNow = getGitInfo(st.worktree);
+    st.head_sha = gitNow.headSha;
+    st.dirty_files = gitNow.dirtyFiles;
+    st.worker_pid = null;
+    st.worker_pgid = null;
+    st.exit_code = exitInfo.code;
+    st.signal = exitInfo.signal;
+
+    const cleanTail = redactSecrets(stripAnsi(tailBuf));
+    const failureClass = killedByGuard || runner.classifyFailure(cleanTail, exitInfo.code, exitInfo.signal);
+    st.failure_class = failureClass;
+
+    appendJournalEvent(dirs, {
+      type: 'TurnExited',
+      ledger_id: st.ledger_id,
+      seat: st.seat,
+      item_code: st.item_code,
+      run_id: st.run_id,
+      attempt: st.attempt,
+      model: activeModel,
+      exit_code: exitInfo.code,
+      signal: exitInfo.signal,
+      failure_class: failureClass,
+      head_sha: gitNow.headSha,
+      dirty_files: gitNow.dirtyFiles,
+      log_tail: cleanTail.slice(-2048),
+    });
+
+    // 1. Transient retry (429 / ModelUnavailable)
+    if (
+      (failureClass === 'RATE_LIMITED' || failureClass === 'MODEL_UNAVAILABLE') &&
+      retryCount < st.max_retries
+    ) {
+      retryCount += 1;
+      if (modelIdx + 1 < modelsToTry.length) modelIdx += 1;
+      writeJsonAtomic(statePath, st);
+      await sleep(retryBackoffBaseMs * retryCount);
+      continue;
+    }
+
+    // 2. Non-retryable hard errors
+    if (failureClass === 'AUTH_ERROR') {
+      finalizeState(dirs, statePath, st, 'FAILED_AUTH', seatSecret);
+      return;
+    }
+    if (failureClass === 'RATE_LIMITED' || failureClass === 'MODEL_UNAVAILABLE') {
+      finalizeState(dirs, statePath, st, 'FAILED_QUOTA', seatSecret);
+      return;
+    }
+    if (failureClass === 'CONTEXT_LIMIT') {
+      finalizeState(dirs, statePath, st, 'CONTEXT_LIMIT', seatSecret);
+      return;
+    }
+
+    // 3. Stall / Timeout -> re-arm if budget remains
+    if (killedByGuard === 'STALLED' || killedByGuard === 'TIMED_OUT') {
+      appendJournalEvent(dirs, {
+        type: 'SeatStalled',
+        ledger_id: st.ledger_id,
+        seat: st.seat,
+        item_code: st.item_code,
+        run_id: st.run_id,
+        reason: killedByGuard,
+      });
+      if (st.rearm_count < st.max_rearms) {
+        currentPromptPath = triggerRearm(dirs, statePath, st, {
+          reason: `previous turn ${killedByGuard.toLowerCase()} without completing`,
+          dirtyFiles: gitNow.dirtyFiles,
+          logTail: cleanTail.slice(-1500),
+        });
+        continue;
+      }
+      finalizeState(dirs, statePath, st, 'STALLED', seatSecret);
+      return;
+    }
+
+    // 4. Non-zero crash
+    if (exitInfo.code !== 0) {
+      const crashState = gitNow.dirtyFiles.length > 0 ? 'DEAD_DIRTY' : 'STOPPED';
+      finalizeState(dirs, statePath, st, crashState, seatSecret);
+      return;
+    }
+
+    // 5. Clean exit (code === 0): verify report, verdict, dirty files, owned_paths, required_for_done
+    const rep = readReportFile(st.report_path, dirs.reportsDir);
+    st.report_sha256 = rep.sha256;
+
+    const changedFiles = getChangedFilesSince(st.worktree, st.base_sha);
+    const outOfScope =
+      st.owned_paths && st.owned_paths.length > 0
+        ? changedFiles.filter((f) => !pathMatchesOwned(f, st.owned_paths))
+        : [];
+    st.out_of_scope_files = outOfScope;
+
+    let missingCols = [];
+    if (
+      rep.parsed.valid &&
+      rep.parsed.status === 'DONE' &&
+      st.item_id &&
+      st.required_columns &&
+      st.required_columns.length > 0
+    ) {
+      const store = new LedgerStore(dirs.dbPath);
+      try {
+        const { item } = resolveItem(store, st.ledger_id, st.item_id);
+        const mergedExt = { ...(item.ext || {}), ...((rep.parsed.verdict && rep.parsed.verdict.ext) || {}) };
+        missingCols = st.required_columns.filter(
+          (k) => mergedExt[k] === undefined || mergedExt[k] === null || mergedExt[k] === ''
+        );
+      } finally {
+        store.close();
+      }
+    }
+
+    let rearmReason = null;
+    let exhaustedState = 'GIVEUP_NO_REPORT';
+
+    if (!rep.exists || !rep.parsed.valid) {
+      rearmReason = `exited 0 without writing a valid terminal report to ${st.report_path} (${rep.parsed.error})`;
+      exhaustedState = 'GIVEUP_NO_REPORT';
+    } else if (outOfScope.length > 0) {
+      rearmReason = `edited files outside owned_paths: ${outOfScope.join(', ')}`;
+      exhaustedState = 'SCOPE_VIOLATION';
+    } else if (
+      (rep.parsed.status === 'DONE' || rep.parsed.status === 'DONE_WITH_CONCERNS') &&
+      gitNow.dirtyFiles.length > 0
+    ) {
+      rearmReason = `declared ${rep.parsed.status} with ${gitNow.dirtyFiles.length} uncommitted file(s)`;
+      exhaustedState = 'EXITED_DIRTY';
+    } else if (missingCols.length > 0) {
+      rearmReason = `declared DONE while missing required_for_done columns: ${missingCols.join(', ')}`;
+      exhaustedState = 'GIVEUP_NO_REPORT';
+    }
+
+    if (rearmReason) {
+      if (st.rearm_count < st.max_rearms) {
+        currentPromptPath = triggerRearm(dirs, statePath, st, {
+          reason: rearmReason,
+          dirtyFiles: gitNow.dirtyFiles,
+          outOfScopeFiles: outOfScope,
+          missingColumns: missingCols,
+          logTail: cleanTail.slice(-1500),
+        });
+        continue;
+      }
+      finalizeState(dirs, statePath, st, exhaustedState, seatSecret);
+      return;
+    }
+
+    // Valid terminal verdict!
+    const verdict = rep.parsed.verdict;
+    st.report_status = verdict.status;
+    st.report_verdict = verdict;
+
+    appendJournalEvent(dirs, {
+      type: 'ReportRecorded',
+      ledger_id: st.ledger_id,
+      seat: st.seat,
+      role: st.role,
+      item_code: st.item_code,
+      run_id: st.run_id,
+      report_path: st.report_path,
+      status: verdict.status,
+      commit_sha: verdict.commit_sha || gitNow.headSha,
+      summary: verdict.summary,
+      evidence: verdict.evidence,
+      concerns: verdict.concerns,
+      blocker: verdict.blocker,
+      review_verdict: verdict.review_verdict,
+      report_body: rep.body.slice(0, 65536),
+    });
+
+    syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret);
+    finalizeState(dirs, statePath, st, verdict.status, seatSecret);
+    return;
+  }
+}
+
+function triggerRearm(dirs, statePath, st, details) {
+  st.rearm_count += 1;
+  const at = new Date().toISOString();
+  st.rearms.push({ attempt: st.rearm_count, reason: details.reason, at });
+  st.state = 'REARMING';
+  const rearmPromptPath = path.join(
+    dirs.promptsDir,
+    `${st.seat}--${st.run_id}-rearm${st.rearm_count}.md`
+  );
+  const content = composeRearmPrompt({
+    attempt: st.rearm_count,
+    maxRearms: st.max_rearms,
+    reason: details.reason,
+    worktree: st.worktree,
+    headSha: st.head_sha,
+    dirtyFiles: details.dirtyFiles || [],
+    outOfScopeFiles: details.outOfScopeFiles || [],
+    missingColumns: details.missingColumns || [],
+    logTail: details.logTail || '',
+    reportPath: st.report_path,
+    dbPath: st.db_path,
+  });
+  fs.writeFileSync(rearmPromptPath, content, 'utf8');
+  appendJournalEvent(dirs, {
+    type: 'RearmTriggered',
+    ledger_id: st.ledger_id,
+    seat: st.seat,
+    item_code: st.item_code,
+    run_id: st.run_id,
+    attempt: st.rearm_count,
+    reason: details.reason,
+    dirty_files: details.dirtyFiles || [],
+  });
+  writeJsonAtomic(statePath, st);
+  return rearmPromptPath;
+}
+
+function syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret) {
+  const store = new LedgerStore(dirs.dbPath);
+  try {
+    const commitSha = verdict.commit_sha || st.head_sha || null;
+
+    // 1. Reviewer records review verdict into ledger_item_review
+    if (REVIEW_ROLES.has(st.role) && st.item_id && verdict.review_verdict && commitSha) {
+      if (verdict.review_verdict === 'approve' || verdict.review_verdict === 'reject') {
+        try {
+          store.reviewItem({
+            ledger_id: st.ledger_id,
+            seat_secret: seatSecret,
+            item_id: st.item_id,
+            verdict: verdict.review_verdict,
+            sha: commitSha,
+            reason: verdict.summary || verdict.blocker || '',
+          });
+        } catch {
+          // keep supervisor resilient
+        }
+      }
+    } else if (st.item_id && !REVIEW_ROLES.has(st.role)) {
+      // 2. Execution role updates ledger_item
+      const setObj = {};
+      const setExt = verdict.ext && typeof verdict.ext === 'object' ? verdict.ext : undefined;
+
+      if (verdict.status === 'DONE' || verdict.status === 'DONE_WITH_CONCERNS') {
+        if (st.requires_review) {
+          setObj.refs = {
+            pending_review_sha: commitSha,
+            report_path: st.report_path,
+          };
+        } else {
+          setObj.status = verdict.status === 'DONE' ? 'done' : 'concern';
+          setObj.refs = {
+            commit_sha: commitSha,
+            report_path: st.report_path,
+          };
+        }
+      } else if (verdict.status === 'BLOCKED') {
+        setObj.status = 'blocked';
+      }
+
+      if (Object.keys(setObj).length > 0 || setExt) {
+        try {
+          const { item: curItem } = resolveItem(store, st.ledger_id, st.item_id);
+          store.ledgerUpdateItem({
+            ledger_id: st.ledger_id,
+            actor: { type: 'system', id: 'squad' },
+            idempotency_key: `squad-finish-${st.run_id}`,
+            item_id: st.item_id,
+            expected_version: curItem.version,
+            ...(Object.keys(setObj).length > 0 ? { set: setObj } : {}),
+            ...(setExt ? { set_ext: setExt } : {}),
+            note: `${verdict.status}: ${verdict.summary || verdict.blocker || st.report_path}`.slice(
+              0,
+              1000
+            ),
+          });
+        } catch {
+          // ignore if item state changed concurrently
+        }
+      }
+    }
+
+    // 3. Notify leader via ledger_message (if a leader seat exists and isn't this seat)
+    const seats = store.listSeats(st.ledger_id, { include_released: false });
+    const leader = seats.find((s) => s.role === 'leader');
+    if (leader && leader.node_id !== st.seat) {
+      const body = [
+        `[${verdict.status}] seat=${st.seat} item=${st.item_code || 'room'}`,
+        commitSha ? `sha=${commitSha}` : null,
+        st.requires_review && verdict.status === 'DONE' ? '(ready for review)' : null,
+        verdict.summary ? `summary: ${verdict.summary}` : null,
+        verdict.blocker ? `blocker: ${verdict.blocker}` : null,
+        `report: ${st.report_path}`,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      try {
+        store.sendMessage({
+          ledger_id: st.ledger_id,
+          actor: { type: 'system', id: 'squad' },
+          to_node_id: leader.node_id,
+          kind:
+            verdict.status === 'BLOCKED' || verdict.status === 'NEEDS_CONTEXT'
+              ? 'conflict'
+              : 'decision',
+          item_id: st.item_id || null,
+          body: redactSecrets(body),
+        });
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    store.close();
+  }
+}
+
+function finalizeState(dirs, statePath, st, finalState, seatSecret) {
+  st.state = finalState;
+  st.ended_at = new Date().toISOString();
+  st.supervisor_pid = null;
+  st.worker_pid = null;
+  st.worker_pgid = null;
+  writeJsonAtomic(statePath, st);
+
+  if (st.release_seat_on_exit && seatSecret) {
+    try {
+      const store = new LedgerStore(dirs.dbPath);
+      try {
+        store.releaseSeat({ ledger_id: st.ledger_id, seat_secret: seatSecret });
+      } finally {
+        store.close();
+      }
+    } catch {
+      // ignore
+    }
+  }
+  syncMemoryFromLedger(dirs);
+}
+
+function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format = 'table' }) {
+  const dirs = squadDirs(dbPath);
+  const states = listAllStates(dirs, ledgerId).filter((s) => !seat || s.seat === seat);
+
+  const store = fs.existsSync(dirs.dbPath) ? new LedgerStore(dirs.dbPath) : null;
+  let itemsById = new Map();
+  if (store && ledgerId) {
+    try {
+      const snap = store.ledgerRead({ ledger_id: ledgerId, include_archived: false });
+      itemsById = new Map(snap.items.map((it) => [it.item_id, it]));
+    } catch {
+      // ignore
+    } finally {
+      store.close();
+    }
+  }
+
+  const now = Date.now();
+  const rows = states.map((st) => {
+    const live = isStateLive(st);
+    const lastOutMs = Date.parse(st.last_output_at || st.started_at || '') || now;
+    const idleSec = Math.max(0, Math.floor((now - lastOutMs) / 1000));
+    let resolvedState = st.state;
+    if (live && resolvedState === 'RUNNING' && idleSec >= idleWarnSec) {
+      resolvedState = 'IDLE_WARN';
+    } else if (!live && (resolvedState === 'RUNNING' || resolvedState === 'REARMING')) {
+      const git = getGitInfo(st.worktree);
+      resolvedState = git.dirtyFiles.length > 0 ? 'DEAD_DIRTY' : 'STOPPED';
+    }
+    const item = st.item_id ? itemsById.get(st.item_id) : null;
+    const git = fs.existsSync(st.worktree) ? getGitInfo(st.worktree) : { headSha: st.head_sha, dirtyFiles: [] };
+    return {
+      seat: st.seat,
+      role: st.role,
+      state: resolvedState,
+      pid: live ? st.worker_pid || st.supervisor_pid : null,
+      idle_sec: idleSec,
+      rearms: `${st.rearm_count}/${st.max_rearms}`,
+      item: item ? `${item.code} (${item.status})` : st.item_code || '-',
+      dirty: git.dirtyFiles.length,
+      head: git.headSha || '-',
+      summary:
+        (st.report_verdict && (st.report_verdict.summary || st.report_verdict.blocker)) ||
+        st.failure_class ||
+        '-',
+      report_path: st.report_path,
+      run_id: st.run_id,
+    };
+  });
+
+  if (format === 'json') {
+    return { ledger_id: ledgerId, seats: rows };
+  }
+
+  const lines = [
+    `# Squad Status — ${ledgerId || 'all'} (${rows.length} seat(s))`,
+    '| Seat | Role | State | PID | Idle | Rearms | Item | Dirty | HEAD | Summary |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+  ];
+  for (const r of rows) {
+    lines.push(
+      `| ${r.seat} | ${r.role} | ${r.state} | ${r.pid || '-'} | ${r.idle_sec}s | ${r.rearms} | ${r.item} | ${r.dirty} | ${r.head} | ${String(r.summary).replace(/\|/g, '/').slice(0, 60)} |`
+    );
+  }
+  return { text: lines.join('\n') + '\n', seats: rows };
+}
+
+function squadLogs({ dbPath, seat, tail = 80, grep = null }) {
+  const dirs = squadDirs(dbPath);
+  const logPath = path.join(dirs.logsDir, `${seat}.log`);
+  if (!fs.existsSync(logPath)) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `log file not found for seat "${seat}"`);
+  }
+  let lines = redactSecrets(stripAnsi(fs.readFileSync(logPath, 'utf8'))).split(/\r?\n/);
+  if (grep) {
+    const re = new RegExp(grep, 'i');
+    lines = lines.filter((l) => re.test(l));
+  }
+  const sliced = lines.slice(-Math.max(1, Number(tail) || 80));
+  return { seat, log_path: logPath, lines: sliced, text: sliced.join('\n') + '\n' };
+}
+
+function squadReport({ dbPath, seat, runId = null }) {
+  const dirs = squadDirs(dbPath);
+  const statePath = path.join(dirs.stateDir, `${seat}.json`);
+  const st = readJsonSafe(statePath);
+  let targetPath = null;
+  if (runId) {
+    targetPath = path.join(dirs.reportsDir, `${seat}--${runId}.md`);
+  } else if (st && st.report_path) {
+    targetPath = st.report_path;
+  }
+  if (!targetPath) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `no report found for seat "${seat}"`);
+  }
+  const rep = readReportFile(targetPath, dirs.reportsDir);
+  if (!rep.exists) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `report file does not exist yet: ${targetPath}`);
+  }
+  return {
+    seat,
+    run_id: runId || (st && st.run_id) || null,
+    report_path: rep.report_path,
+    sha256: rep.sha256,
+    status: rep.parsed.status,
+    verdict: rep.parsed.verdict,
+    body: rep.body,
+  };
+}
+
+async function squadStop({ dbPath, ledgerId, seat, graceSec = 5, releaseSeat = false }) {
+  const dirs = squadDirs(dbPath);
+  const statePath = path.join(dirs.stateDir, `${seat}.json`);
+  const st = readJsonSafe(statePath);
+  if (!st) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `squad seat state not found: ${seat}`);
+  }
+  const killedWorker = await killProcessTree(st.worker_pid, st.worker_pgid, graceSec * 1000);
+  const killedSup = await killProcessTree(st.supervisor_pid, st.supervisor_pid, 1000);
+
+  st.state = 'STOPPED';
+  st.ended_at = new Date().toISOString();
+  st.worker_pid = null;
+  st.worker_pgid = null;
+  st.supervisor_pid = null;
+  writeJsonAtomic(statePath, st);
+
+  appendJournalEvent(dirs, {
+    type: 'SeatStopped',
+    ledger_id: ledgerId || st.ledger_id,
+    seat,
+    item_code: st.item_code,
+    run_id: st.run_id,
+    reason: 'manual_stop',
+  });
+
+  if (releaseSeat) {
+    const secretFile = path.join(dirs.secretsDir, `${seat}.secret`);
+    if (fs.existsSync(secretFile)) {
+      const secret = fs.readFileSync(secretFile, 'utf8').trim();
+      const store = new LedgerStore(dirs.dbPath);
+      try {
+        store.releaseSeat({ ledger_id: ledgerId || st.ledger_id, seat_secret: secret });
+      } catch {
+        // ignore if already released
+      } finally {
+        store.close();
+      }
+    }
+  }
+  return { ok: true, seat, killed_worker: killedWorker, killed_supervisor: killedSup, state: 'STOPPED' };
+}
+
+async function squadResume({
+  dbPath,
+  ledgerId,
+  seat,
+  model = null,
+  brief = '',
+  cleanReset = false,
+  homeDir = os.homedir(),
+  binPath = path.resolve(__dirname, '..', 'bin', 'ledger.js'),
+}) {
+  const dirs = squadDirs(dbPath);
+  const statePath = path.join(dirs.stateDir, `${seat}.json`);
+  const prev = readJsonSafe(statePath);
+  if (!prev) {
+    throw new LedgerError(ERROR_CODES.NOT_FOUND, `cannot resume: no prior state for seat "${seat}"`);
+  }
+  if (isStateLive(prev)) {
+    throw new LedgerError(ERROR_CODES.CONFLICT, `seat "${seat}" is still running; stop it before resume`);
+  }
+
+  if (cleanReset) {
+    runGit(prev.worktree, ['checkout', '--', '.']);
+    runGit(prev.worktree, ['clean', '-fd']);
+  }
+
+  const git = getGitInfo(prev.worktree);
+  let tail = '';
+  if (fs.existsSync(prev.log_path)) {
+    tail = redactSecrets(stripAnsi(fs.readFileSync(prev.log_path, 'utf8')))
+      .split(/\r?\n/)
+      .slice(-30)
+      .join('\n');
+  }
+
+  const resumeHandoff = [
+    `Previous run: ${prev.run_id} ended with state=${prev.state}, failure_class=${prev.failure_class || 'none'}`,
+    `Current HEAD: ${git.headSha || 'none'} | Dirty files: ${git.dirtyFiles.length ? git.dirtyFiles.join(', ') : 'none'}`,
+    cleanReset ? 'Worktree was clean-reset before this turn.' : null,
+    brief ? `Coordinator guidance: ${brief}` : null,
+    tail ? `Last log lines:\n${tail}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  appendJournalEvent(dirs, {
+    type: 'ResumeTriggered',
+    ledger_id: ledgerId || prev.ledger_id,
+    seat,
+    item_code: prev.item_code,
+    prev_run_id: prev.run_id,
+    guidance: brief || null,
+    clean_reset: Boolean(cleanReset),
+  });
+
+  return squadSpawn({
+    dbPath: dirs.dbPath,
+    ledgerId: ledgerId || prev.ledger_id,
+    seat,
+    worktree: prev.worktree,
+    model: model || prev.model,
+    runnerName: prev.runner,
+    role: prev.role,
+    ttlSec: prev.ttl_sec,
+    itemRef: prev.item_code || prev.item_id,
+    brief: prev.brief_text || brief,
+    envFile: prev.env_file,
+    fallbackModels: prev.fallback_models || [],
+    maxRetries: prev.max_retries,
+    maxRearms: prev.max_rearms,
+    idleMaxSec: prev.idle_max_sec,
+    maxRuntimeSec: prev.max_runtime_sec,
+    isolatedTarget: prev.isolated_target,
+    releaseSeatOnExit: prev.release_seat_on_exit,
+    outputFormat: prev.output_format,
+    resumeHandoff,
+    homeDir,
+    binPath,
+  });
+}
+
+function squadLogDescribe({ dbPath, type = undefined, cursor = null, limit = null }) {
+  const dirs = squadDirs(dbPath);
+  ensureSquadDirs(dirs);
+  const journal = openLogJournal(dirs.eventsDbPath);
+  try {
+    syncLedgerToJournal(journal, dirs.dbPath);
+    const log = createLogSearch(journal);
+    return { tool: toolDescriptions.describe, ...log.describe({ type, cursor, limit }) };
+  } finally {
+    journal.close();
+  }
+}
+
+function squadLogSearch({ dbPath, query, type = null, from = null, through = null, limit = null }) {
+  const dirs = squadDirs(dbPath);
+  ensureSquadDirs(dirs);
+  const journal = openLogJournal(dirs.eventsDbPath);
+  try {
+    syncLedgerToJournal(journal, dirs.dbPath);
+    const log = createLogSearch(journal);
+    return { tool: toolDescriptions.search, ...log.search({ query, type, from, through, limit }) };
+  } finally {
+    journal.close();
+  }
+}
+
+function squadLogQuery({ dbPath, sql, from = null, through = null }) {
+  const dirs = squadDirs(dbPath);
+  ensureSquadDirs(dirs);
+  const journal = openLogJournal(dirs.eventsDbPath);
+  try {
+    syncLedgerToJournal(journal, dirs.dbPath);
+    const log = createLogSearch(journal);
+    return { tool: toolDescriptions.query, ...log.query({ sql, from, through }) };
+  } finally {
+    journal.close();
+  }
+}
+
+function squadLogAppend({ dbPath, type, data, ledgerId = null, seat = null, itemCode = null }) {
+  if (!type || typeof type !== 'string') {
+    throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--type is required');
+  }
+  const dirs = squadDirs(dbPath);
+  ensureSquadDirs(dirs);
+  let payload = data;
+  if (typeof data === 'string') {
+    try {
+      payload = JSON.parse(data);
+    } catch {
+      payload = { text: data };
+    }
+  }
+  const event = {
+    type,
+    ...(ledgerId ? { ledger_id: ledgerId } : {}),
+    ...(seat ? { seat } : {}),
+    ...(itemCode ? { item_code: itemCode } : {}),
+    ...(payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : { data: payload }),
+  };
+  const position = appendJournalEvent(dirs, event);
+  return { ok: true, position, type, events_db: dirs.eventsDbPath };
+}
+
+module.exports = {
+  squadDirs,
+  squadSpawn,
+  squadRunSupervisor,
+  squadStatus,
+  squadLogs,
+  squadReport,
+  squadStop,
+  squadResume,
+  squadLogDescribe,
+  squadLogSearch,
+  squadLogQuery,
+  squadLogAppend,
+  ensureLedgerSkill,
+  pathMatchesOwned,
+  ownedPathsOverlap,
+};

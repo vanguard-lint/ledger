@@ -12,6 +12,19 @@ const {
   installSkill,
   updateSkill,
 } = require('./skill');
+const {
+  squadSpawn,
+  squadRunSupervisor,
+  squadStatus,
+  squadLogs,
+  squadReport,
+  squadStop,
+  squadResume,
+  squadLogDescribe,
+  squadLogSearch,
+  squadLogQuery,
+  squadLogAppend,
+} = require('./squad');
 
 const GROUP_MAP = Object.freeze({
   room: Object.freeze({
@@ -120,6 +133,22 @@ const GROUP_HELP = Object.freeze({
     '  skill update  [--global] [--agents auto|all|agents|claude|gemini] [--index <url>]',
     '',
   ],
+  squad: [
+    'ledger squad — detached worker runner (opencode-first), ledger governance, and log-search agent memory',
+    '',
+    'Subcommands:',
+    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--isolated-target] [--release-seat]',
+    '  squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]',
+    '  squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]',
+    '  squad report --ledger <id> --seat <node> [--run <run_id>] [--json]',
+    '  squad log    describe [--type <T>] [--cursor <c>] [--limit <n>]',
+    '  squad log    search   --query "<FTS5>" [--type <T>] [--from <p>] [--through <p>] [--limit <n>]',
+    '  squad log    query    --sql "SELECT ... FROM events ..." [--from <p>] [--through <p>]',
+    '  squad log    append   --type <T> --data \'<json>\' [--ledger <id>] [--seat <node>] [--item <code>]',
+    '  squad stop   --ledger <id> --seat <node> [--grace 5] [--release-seat]',
+    '  squad resume --ledger <id> --seat <node> [--model <m>] [--brief <txt>] [--clean-reset]',
+    '',
+  ],
 });
 
 function parseFlags(tokens) {
@@ -176,6 +205,44 @@ function parseArgs(argv) {
     throw new LedgerError(
       ERROR_CODES.INVALID_INPUT,
       `unknown subcommand "${sub}" for "ledger skill" (expected: show, check, install, update)`
+    );
+  }
+  if (first === 'squad') {
+    const sub = args[1];
+    if (!sub || sub === '--help' || sub === '-h' || sub === 'help') {
+      return { cmd: 'help', group: 'squad', flags: {} };
+    }
+    if (sub === 'log') {
+      const logSub = args[2];
+      if (!logSub || logSub === '--help' || logSub === '-h' || logSub === 'help') {
+        return { cmd: 'help', group: 'squad', flags: {} };
+      }
+      if (logSub === 'describe' || logSub === 'search' || logSub === 'query' || logSub === 'append') {
+        const flags = parseFlags(args.slice(3));
+        if (flags.help) return { cmd: 'help', group: 'squad', flags };
+        return { cmd: `squad-log-${logSub}`, group: 'squad', flags };
+      }
+      throw new LedgerError(
+        ERROR_CODES.INVALID_INPUT,
+        `unknown subcommand "${logSub}" for "ledger squad log" (expected: describe, search, query, append)`
+      );
+    }
+    if (
+      sub === 'spawn' ||
+      sub === 'status' ||
+      sub === 'logs' ||
+      sub === 'report' ||
+      sub === 'stop' ||
+      sub === 'resume' ||
+      sub === '_run'
+    ) {
+      const flags = parseFlags(args.slice(2));
+      if (flags.help) return { cmd: 'help', group: 'squad', flags };
+      return { cmd: `squad-${sub}`, group: 'squad', flags };
+    }
+    throw new LedgerError(
+      ERROR_CODES.INVALID_INPUT,
+      `unknown subcommand "${sub}" for "ledger squad" (expected: spawn, status, logs, report, log, stop, resume)`
     );
   }
   if (Object.prototype.hasOwnProperty.call(GROUP_MAP, first)) {
@@ -255,13 +322,14 @@ function printHelp(group = null) {
       'Usage: ledger <group> <subcommand> [--db .ledger/ledger.db] [flags]',
       '',
       'Command groups (run "ledger <group> --help" for flags):',
-      '  room   init | create | read | vote | close | replay | export',
+      '  room   init | create | read | summary | vote | close | replay | export',
       '  seat   join | renew | release | list | sweep | grant',
-      '  item   get | add | update',
+      '  item   get | add | update | review',
       '  col    add | update',
       '  msg    send | inbox | ack',
       '  watch  block until messages arrive, target items finish, or ledger closes',
       '  skill  show | install | update (agent skill & multi-agent principles)',
+      '  squad  spawn | status | logs | report | log | stop | resume',
       '',
       'For AI agents:',
       '  ledger skill                Print full SKILL.md workflow and guardrails',
@@ -376,6 +444,169 @@ async function runCli(argv = process.argv) {
       });
       process.stdout.write(`${JSON.stringify(res)}\n`);
       return 0;
+    } catch (err) {
+      const out =
+        err instanceof LedgerError
+          ? err.toJSON()
+          : { error: 'internal_error', message: err.message };
+      process.stderr.write(`${JSON.stringify(out)}\n`);
+      return 1;
+    }
+  }
+
+  if (cmd.startsWith('squad-')) {
+    const dbPath = flags.db || '.ledger/ledger.db';
+    try {
+      if (cmd === 'squad-_run') {
+        await squadRunSupervisor(flags.state);
+        return 0;
+      }
+      if (cmd === 'squad-spawn') {
+        let brief = flags.brief ? String(flags.brief) : '';
+        if (flags.prompt === '-') {
+          brief = fs.readFileSync(0, 'utf8');
+        }
+        const splitCsv = (v) =>
+          typeof v === 'string'
+            ? v
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+        const res = await squadSpawn({
+          dbPath,
+          ledgerId: flags.ledger,
+          seat: flags.seat,
+          worktree: flags.worktree,
+          model: flags.model,
+          runnerName: flags.runner || 'opencode',
+          role: flags.role || 'worker',
+          ttlSec: flags.ttl !== undefined ? Number(flags.ttl) : 1800,
+          itemRef: flags.item || null,
+          brief,
+          promptFile: flags['prompt-file'] || null,
+          envFile: flags['env-file'] || null,
+          requireEnv: splitCsv(flags['require-env']),
+          fallbackModels: splitCsv(flags['fallback-models']),
+          maxRetries: flags['max-retries'] !== undefined ? Number(flags['max-retries']) : 2,
+          maxRearms: flags['max-rearms'] !== undefined ? Number(flags['max-rearms']) : 2,
+          ensureSkill: flags['ensure-skill'] || 'auto',
+          idleMaxSec: flags['idle-max'] !== undefined ? Number(flags['idle-max']) : 900,
+          maxRuntimeSec: flags['max-runtime'] !== undefined ? Number(flags['max-runtime']) : 3600,
+          isolatedTarget: Boolean(flags['isolated-target']),
+          releaseSeatOnExit: Boolean(flags['release-seat']),
+          outputFormat: flags['output-format'] || 'json',
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-status') {
+        const format = flags.format || 'table';
+        const res = squadStatus({
+          dbPath,
+          ledgerId: flags.ledger,
+          seat: flags.seat || null,
+          idleWarnSec: flags['idle-warn'] !== undefined ? Number(flags['idle-warn']) : 300,
+          format,
+        });
+        if (format === 'json') {
+          process.stdout.write(`${JSON.stringify(res)}\n`);
+        } else {
+          process.stdout.write(res.text);
+        }
+        return 0;
+      }
+      if (cmd === 'squad-logs') {
+        const res = squadLogs({
+          dbPath,
+          seat: flags.seat,
+          tail: flags.tail !== undefined ? Number(flags.tail) : 80,
+          grep: flags.grep || null,
+        });
+        process.stdout.write(res.text);
+        return 0;
+      }
+      if (cmd === 'squad-report') {
+        const res = squadReport({
+          dbPath,
+          seat: flags.seat,
+          runId: flags.run || null,
+        });
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify(res)}\n`);
+        } else {
+          process.stdout.write(res.body);
+          if (!res.body.endsWith('\n')) process.stdout.write('\n');
+        }
+        return 0;
+      }
+      if (cmd === 'squad-stop') {
+        const res = await squadStop({
+          dbPath,
+          ledgerId: flags.ledger,
+          seat: flags.seat,
+          graceSec: flags.grace !== undefined ? Number(flags.grace) : 5,
+          releaseSeat: Boolean(flags['release-seat']),
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-resume') {
+        const res = await squadResume({
+          dbPath,
+          ledgerId: flags.ledger,
+          seat: flags.seat,
+          model: flags.model || null,
+          brief: flags.brief ? String(flags.brief) : '',
+          cleanReset: Boolean(flags['clean-reset']),
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-log-describe') {
+        const res = squadLogDescribe({
+          dbPath,
+          type: flags.type !== undefined ? (flags.type === 'null' ? null : String(flags.type)) : undefined,
+          cursor: flags.cursor !== undefined ? Number(flags.cursor) : null,
+          limit: flags.limit !== undefined ? Number(flags.limit) : null,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-log-search') {
+        const res = squadLogSearch({
+          dbPath,
+          query: flags.query,
+          type: flags.type || null,
+          from: flags.from !== undefined ? Number(flags.from) : null,
+          through: flags.through !== undefined ? Number(flags.through) : null,
+          limit: flags.limit !== undefined ? Number(flags.limit) : null,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-log-query') {
+        const res = squadLogQuery({
+          dbPath,
+          sql: flags.sql,
+          from: flags.from !== undefined ? Number(flags.from) : null,
+          through: flags.through !== undefined ? Number(flags.through) : null,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
+      if (cmd === 'squad-log-append') {
+        const res = squadLogAppend({
+          dbPath,
+          type: flags.type,
+          data: flags.data,
+          ledgerId: flags.ledger || null,
+          seat: flags.seat || null,
+          itemCode: flags.item || null,
+        });
+        process.stdout.write(`${JSON.stringify(res)}\n`);
+        return 0;
+      }
     } catch (err) {
       const out =
         err instanceof LedgerError

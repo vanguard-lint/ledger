@@ -1,0 +1,588 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const {
+  LedgerStore,
+  squadSpawn,
+  squadStatus,
+  squadLogs,
+  squadReport,
+  squadStop,
+  squadResume,
+  squadLogDescribe,
+  squadLogSearch,
+  squadLogQuery,
+  squadLogAppend,
+} = require('../lib');
+const { parseReportVerdict } = require('../lib/squad-report');
+
+const BIN_PATH = path.resolve(__dirname, '..', 'bin', 'ledger.js');
+
+function mkTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function initGitRepo(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const run = (args) => {
+    const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+    if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+  run(['init']);
+  run(['config', 'user.email', 'test@example.com']);
+  run(['config', 'user.name', 'Test']);
+  fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'other'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'app.txt'), 'v1\n', 'utf8');
+  fs.writeFileSync(path.join(dir, 'other', 'keep.txt'), 'keep\n', 'utf8');
+  run(['add', '.']);
+  run(['commit', '-m', 'init']);
+  return run(['rev-parse', '--short', 'HEAD']);
+}
+
+function writeMockRunner(dir, code) {
+  const scriptPath = path.join(dir, 'mock-runner.js');
+  fs.writeFileSync(scriptPath, code, 'utf8');
+  return scriptPath;
+}
+
+async function waitForTerminal(dbPath, ledgerId, seat, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = squadStatus({ dbPath, ledgerId, seat, format: 'json' });
+    const row = st.seats.find((s) => s.seat === seat);
+    if (row && !['RUNNING', 'IDLE_WARN', 'REARMING'].includes(row.state)) {
+      return row;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`timed out waiting for seat ${seat} to finish`);
+}
+
+function createRoomWithItems(dbPath, extraOpts = {}) {
+  const store = new LedgerStore(dbPath);
+  try {
+    const ledger = store.createLedger({
+      workflow_id: 'wf_squad',
+      run_id: `run_${Date.now()}_${Math.random().toString(16).slice(2)}`,
+      name: 'main',
+      room_mode: 'orchestrator',
+      max_seats: 6,
+      max_ttl_sec: 3600,
+      max_wip_per_node: extraOpts.max_wip_per_node ?? 2,
+      columns: extraOpts.columns || [],
+    });
+    const leader = store.joinSeat({
+      ledger_id: ledger.ledger_id,
+      node_id: 'lead',
+      prefer_role: 'leader',
+      ttl_sec: 1800,
+    });
+    const added = store.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: leader.seat_secret,
+      idempotency_key: 'add-1',
+      items: extraOpts.items || [
+        {
+          code: 'ITEM-1',
+          title: 'Build feature A',
+          owned_paths: ['src/'],
+          requires_review: extraOpts.requires_review || false,
+        },
+        {
+          code: 'ITEM-2',
+          title: 'Blocked task',
+          blocked_by: ['ITEM-1'],
+          owned_paths: ['other/'],
+        },
+      ],
+    });
+    return { ledger, leader, items: added.items };
+  } finally {
+    store.close();
+  }
+}
+
+test('verdict parser handles JSON fence and markdown-decorated fallback', () => {
+  const okJson = parseReportVerdict(
+    '# Report\nAll green.\n```json\n{"status":"DONE","commit_sha":"abc1234","summary":"ok","evidence":["npm test"]}\n```\n'
+  );
+  assert.equal(okJson.valid, true);
+  assert.equal(okJson.format, 'json_fence');
+  assert.equal(okJson.status, 'DONE');
+  assert.equal(okJson.verdict.commit_sha, 'abc1234');
+
+  const okFallback = parseReportVerdict('# Report\n- **STATUS:** DONE_WITH_CONCERNS\nDetails here.\n');
+  assert.equal(okFallback.valid, true);
+  assert.equal(okFallback.format, 'fallback_header');
+  assert.equal(okFallback.status, 'DONE_WITH_CONCERNS');
+
+  const missing = parseReportVerdict('# Report\nI tried my best.\n');
+  assert.equal(missing.valid, false);
+});
+
+test('squad spawn enforces ledger bindings, leader room scope, skill preflight, and zero repo pollution', async () => {
+  const tmp = mkTmpDir('ledger-squad-bind-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const wt = path.join(tmp, 'wt1');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  initGitRepo(wt);
+
+  const { ledger } = createRoomWithItems(dbPath);
+
+  const mockScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const reportPath = process.env.LEDGER_REPORT_PATH;
+    console.log(JSON.stringify({ type: 'text', text: 'Working with token sk-supersecret1234567890' }));
+    fs.writeFileSync(reportPath, '# Done\\n\\n\`\`\`json\\n{"status":"DONE","commit_sha":null,"summary":"completed cleanly","evidence":["ok"]}\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = mockScript;
+  process.env.LEDGER_SQUAD_RETRY_BACKOFF_MS = '50';
+
+  // 1. Execution role without --item is rejected
+  await assert.rejects(
+    () =>
+      squadSpawn({
+        dbPath,
+        ledgerId: ledger.ledger_id,
+        seat: 'w1',
+        worktree: wt,
+        model: 'mock/v1',
+        runnerName: 'mock',
+        role: 'writer',
+        homeDir: fakeHome,
+        binPath: BIN_PATH,
+      }),
+    /--item is required/
+  );
+
+  // 2. Blocked item is rejected
+  await assert.rejects(
+    () =>
+      squadSpawn({
+        dbPath,
+        ledgerId: ledger.ledger_id,
+        seat: 'w1',
+        worktree: wt,
+        model: 'mock/v1',
+        runnerName: 'mock',
+        role: 'writer',
+        itemRef: 'ITEM-2',
+        homeDir: fakeHome,
+        binPath: BIN_PATH,
+      }),
+    /blocked by unfinished/
+  );
+
+  // 3. Room-scoped observer spawns WITHOUT --item, auto-installs skill in fakeHome, leaves repo clean
+  const obs = await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'obs1',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'observer',
+    brief: 'Observe room state',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  assert.equal(obs.skill_source, 'user_installed');
+  assert.equal(fs.existsSync(path.join(fakeHome, '.agents', 'skills', 'ledger', 'SKILL.md')), true);
+
+  // Verify initial prompt includes required log-tools instruction
+  const stateObj = JSON.parse(fs.readFileSync(obs.state_path, 'utf8'));
+  const promptText = fs.readFileSync(stateObj.prompt_path, 'utf8');
+  assert.match(promptText, /Use the log tools to find relevant information in your event history/);
+
+  const finalObs = await waitForTerminal(dbPath, ledger.ledger_id, 'obs1');
+  assert.equal(finalObs.state, 'DONE');
+  assert.equal(finalObs.dirty, 0);
+
+  // Verify secret redaction in logs AND log-search events.sqlite
+  const logs = squadLogs({ dbPath, seat: 'obs1', tail: 20 });
+  assert.doesNotMatch(logs.text, /sk-supersecret1234567890/);
+  assert.match(logs.text, /\[REDACTED\]/);
+
+  const searchRes = squadLogSearch({ dbPath, query: 'completed' });
+  assert.ok(searchRes.hits.length >= 1);
+  const allEvents = squadLogQuery({
+    dbPath,
+    sql: 'SELECT type, event FROM events',
+  });
+  assert.doesNotMatch(allEvents.text, /sk-supersecret1234567890/);
+
+  // Verify read-only SQL guard rejects PRAGMA and UPDATE
+  assert.throws(() => squadLogQuery({ dbPath, sql: 'PRAGMA table_info(events)' }), /rejected/i);
+  assert.throws(() => squadLogQuery({ dbPath, sql: 'DELETE FROM events' }), /rejected/i);
+
+  // Verify log append + describe + ledger sync
+  const appRes = squadLogAppend({
+    dbPath,
+    type: 'BugPattern',
+    data: { note: 'SurrealDB lock retry needed' },
+    ledgerId: ledger.ledger_id,
+    seat: 'obs1',
+  });
+  assert.equal(appRes.ok, true);
+  const desc = squadLogDescribe({ dbPath });
+  const typeNames = desc.types.map((t) => t.type);
+  assert.ok(typeNames.includes('SquadSpawned'));
+  assert.ok(typeNames.includes('ReportRecorded'));
+  assert.ok(typeNames.includes('LedgerEvent'));
+  assert.ok(typeNames.includes('BugPattern'));
+
+  const rep = squadReport({ dbPath, seat: 'obs1' });
+  assert.equal(rep.status, 'DONE');
+});
+
+test('anti-giveup re-arm loop wakes up worker and fails closed on exhaustion', async () => {
+  const tmp = mkTmpDir('ledger-squad-rearm-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const wt = path.join(tmp, 'wt');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  initGitRepo(wt);
+
+  const { ledger } = createRoomWithItems(dbPath, {
+    items: [
+      { code: 'ITEM-1', title: 'Recoverable giveup', owned_paths: ['src/'] },
+      { code: 'ITEM-2', title: 'Persistent giveup', owned_paths: ['other/'] },
+    ],
+  });
+
+  // 1. Exits 0 without report on attempt 1, succeeds on re-arm attempt 2
+  const counterFile = path.join(tmp, 'count.txt');
+  const recoverScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const c = fs.existsSync(${JSON.stringify(counterFile)}) ? Number(fs.readFileSync(${JSON.stringify(counterFile)}, 'utf8')) : 0;
+    fs.writeFileSync(${JSON.stringify(counterFile)}, String(c + 1));
+    if (c === 0) {
+      console.log('Stopping early without report');
+      process.exit(0);
+    }
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Fixed\\n\`\`\`json\\n{"status":"DONE","summary":"finished on rearm"}\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = recoverScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-recover',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'writer',
+    itemRef: 'ITEM-1',
+    maxRearms: 2,
+    ensureSkill: 'prompt',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const recRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-recover');
+  assert.equal(recRes.state, 'DONE');
+  assert.equal(recRes.rearms, '1/2');
+
+  // 2. Always exits 0 without report -> GIVEUP_NO_REPORT
+  const giveupScript = writeMockRunner(tmp, `console.log('no report ever'); process.exit(0);`);
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = giveupScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-giveup',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'writer',
+    itemRef: 'ITEM-2',
+    maxRearms: 1,
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const giveupRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-giveup');
+  assert.equal(giveupRes.state, 'GIVEUP_NO_REPORT');
+  assert.equal(giveupRes.rearms, '1/1');
+});
+
+test('owned_paths scope violation, requires_review handoff, and reviewer self-review guard', async () => {
+  const tmp = mkTmpDir('ledger-squad-scope-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const wt = path.join(tmp, 'wt');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  initGitRepo(wt);
+
+  // Create a council room so an independent auditor seat can record reviews
+  const storeSetup = new LedgerStore(dbPath);
+  let ledger;
+  try {
+    ledger = storeSetup.createLedger({
+      workflow_id: 'wf_council',
+      run_id: `run_council_${Date.now()}`,
+      name: 'main',
+      room_mode: 'council',
+      max_seats: 6,
+      max_ttl_sec: 3600,
+    });
+    const planner = storeSetup.joinSeat({
+      ledger_id: ledger.ledger_id,
+      node_id: 'plan1',
+      prefer_role: 'planner',
+      ttl_sec: 1800,
+    });
+    storeSetup.ledgerAddItems({
+      ledger_id: ledger.ledger_id,
+      seat_secret: planner.seat_secret,
+      idempotency_key: 'add-scoped-1',
+      items: [
+        { code: 'ITEM-1', title: 'Scoped feature', owned_paths: ['src/'], requires_review: true },
+      ],
+    });
+  } finally {
+    storeSetup.close();
+  }
+
+  // 1. Writer touches out-of-scope file `other/keep.txt` -> SCOPE_VIOLATION
+  const badScopeScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.cwd(), 'other', 'keep.txt'), 'hacked\\n');
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Done\\n\`\`\`json\\n{"status":"DONE","summary":"edited other"}\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = badScopeScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-scope',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'worker',
+    itemRef: 'ITEM-1',
+    maxRearms: 0,
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const badRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-scope');
+  assert.equal(badRes.state, 'SCOPE_VIOLATION');
+
+  // 2. Resume with --clean-reset and edit inside src/ + commit cleanly
+  const goodScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { spawnSync } = require('node:child_process');
+    fs.writeFileSync(path.join(process.cwd(), 'src', 'app.txt'), 'v2\\n');
+    spawnSync('git', ['add', 'src/app.txt'], { cwd: process.cwd() });
+    spawnSync('git', ['commit', '-m', 'update src'], { cwd: process.cwd() });
+    const sha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).stdout.trim();
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Done\\n\`\`\`json\\n' + JSON.stringify({ status: 'DONE', commit_sha: sha, summary: 'updated src' }) + '\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = goodScript;
+
+  await squadResume({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-scope',
+    brief: 'Stay inside src/',
+    cleanReset: true,
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const goodRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-scope');
+  assert.equal(goodRes.state, 'DONE');
+  assert.equal(goodRes.dirty, 0);
+
+  // Item must stay in `doing` with pending_review_sha because requires_review = true
+  const store = new LedgerStore(dbPath);
+  let pendingSha;
+  try {
+    const snap = store.ledgerRead({ ledger_id: ledger.ledger_id });
+    const item = snap.items.find((it) => it.code === 'ITEM-1');
+    assert.equal(item.status, 'doing');
+    assert.ok(item.refs && item.refs.pending_review_sha);
+    pendingSha = item.refs.pending_review_sha;
+  } finally {
+    store.close();
+  }
+
+  // 3. Self-review by w-scope is forbidden
+  await assert.rejects(
+    () =>
+      squadSpawn({
+        dbPath,
+        ledgerId: ledger.ledger_id,
+        seat: 'w-scope',
+        worktree: wt,
+        model: 'mock/v1',
+        runnerName: 'mock',
+        role: 'auditor',
+        itemRef: 'ITEM-1',
+        ensureSkill: 'off',
+        homeDir: fakeHome,
+        binPath: BIN_PATH,
+      }),
+    /self-review forbidden/
+  );
+
+  // 4. Separate auditor records approve into ledger_item_review
+  const revScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Review\\n\`\`\`json\\n' + JSON.stringify({ status: 'DONE', commit_sha: ${JSON.stringify(pendingSha)}, review_verdict: 'approve', summary: 'LGTM' }) + '\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = revScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'rev1',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'auditor',
+    itemRef: 'ITEM-1',
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const revRes = await waitForTerminal(dbPath, ledger.ledger_id, 'rev1');
+  assert.equal(revRes.state, 'DONE');
+
+  // Confirm review synced into log-search as LedgerReview
+  const revSearch = squadLogSearch({ dbPath, query: 'LGTM', type: 'LedgerReview' });
+  assert.ok(revSearch.hits.length >= 1);
+});
+
+test('fallback model retry on 429, fail-fast AUTH_ERROR, and clean squad stop', async () => {
+  const tmp = mkTmpDir('ledger-squad-retry-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const wt = path.join(tmp, 'wt');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  initGitRepo(wt);
+
+  const { ledger } = createRoomWithItems(dbPath, {
+    items: [
+      { code: 'ITEM-1', title: 'Retry 429', owned_paths: ['src/'] },
+      { code: 'ITEM-2', title: 'Auth fail', owned_paths: ['other/'] },
+    ],
+  });
+
+  // 1. 429 on primary model -> retries on fallback model and succeeds
+  const retryScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const model = process.argv[2];
+    if (model === 'mock/primary') {
+      console.error('HTTP 429 rate limit exceeded');
+      process.exit(1);
+    }
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# OK\\n\`\`\`json\\n{"status":"DONE","summary":"succeeded on fallback"}\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = retryScript;
+  process.env.LEDGER_SQUAD_RETRY_BACKOFF_MS = '30';
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-retry',
+    worktree: wt,
+    model: 'mock/primary',
+    fallbackModels: ['mock/fallback'],
+    maxRetries: 1,
+    runnerName: 'mock',
+    role: 'writer',
+    itemRef: 'ITEM-1',
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  const retryRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-retry');
+  assert.equal(retryRes.state, 'DONE');
+
+  // 2. 401 AUTH_ERROR fails fast without retry
+  const authScript = writeMockRunner(
+    tmp,
+    `console.error('401 Unauthorized invalid api key'); process.exit(1);`
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = authScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-auth',
+    worktree: wt,
+    model: 'mock/primary',
+    fallbackModels: ['mock/fallback'],
+    maxRetries: 2,
+    runnerName: 'mock',
+    role: 'writer',
+    itemRef: 'ITEM-2',
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  const authRes = await waitForTerminal(dbPath, ledger.ledger_id, 'w-auth');
+  assert.equal(authRes.state, 'FAILED_AUTH');
+
+  // 3. Long-running observer stopped cleanly via squadStop
+  const sleepScript = writeMockRunner(
+    tmp,
+    `setInterval(() => console.log('tick'), 1000);`
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = sleepScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'obs-sleep',
+    worktree: wt,
+    model: 'mock/primary',
+    runnerName: 'mock',
+    role: 'observer',
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  const stopped = await squadStop({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'obs-sleep',
+    graceSec: 1,
+    releaseSeat: true,
+  });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.state, 'STOPPED');
+});

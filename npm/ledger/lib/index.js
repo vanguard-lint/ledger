@@ -5,6 +5,8 @@ const { SCHEMA_SQL } = require('./schema');
 const { ERROR_CODES, LedgerError } = require('./validation');
 const { generateUlid } = require('./ulid');
 const { formatLedgerMarkdown, formatLedgerCsv, formatLedger } = require('./export');
+const squad = require('./squad');
+const logSearch = require('./log-search');
 
 module.exports = {
   LedgerStore,
@@ -15,4 +17,6 @@ module.exports = {
   formatLedgerMarkdown,
   formatLedgerCsv,
   formatLedger,
+  ...squad,
+  logSearch,
 };

@@ -137,6 +137,7 @@ Six core work groups plus `skill` (`ledger <group> --help` for flags; `--version
 | `ledger msg` | `send`, `inbox`, `ack` | Append-only messaging (`info`, `question`, `conflict`, `decision`) and acks |
 | `ledger watch` | *(top-level)* | Wake on new messages, `--until-items-done <codes|*>`, or ledger close |
 | `ledger skill` | `show`, `check`, `install`, `update` | Print bundled `SKILL.md`/principles offline, check `ETag`/24h TTL freshness, install to `.agents/skills/`, or sync from GitHub |
+| `ledger squad` | `spawn`, `status`, `logs`, `report`, `log`, `stop`, `resume` | Detached `opencode`-first worker runner bound to `ledger.db` governance, report/re-arm loop, and zero-dep `log-search` raw event memory (`.vanguard/docs/design/squad.md`) |
 
 Legacy flat commands remain supported as hidden backward-compatible aliases.
 
