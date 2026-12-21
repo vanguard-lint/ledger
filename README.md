@@ -16,6 +16,8 @@
   ·
   <a href=".vanguard/docs/principles/adversarial-evolution.md">PRINCIPLES</a>
   ·
+  <a href="#agent-templates">AGENT TEMPLATES</a>
+  ·
   <a href="ROADMAP.md">ROADMAP</a>
   ·
   <a href="skills/ledger/SKILL.md"><strong>SKILL</strong></a>
@@ -63,6 +65,21 @@ ledger skill update            # sync latest skill & principles from GitHub (SHA
 ```
 
 In a fresh sandbox, agents running `ledger --help` are directed to `ledger skill` (prints `SKILL.md` offline) and `ledger skill --principles`. Source files live at [skills/ledger/SKILL.md](skills/ledger/SKILL.md) and [.well-known/agent-skills/index.json](.well-known/agent-skills/index.json).
+
+## Agent templates
+
+- [Coordinator AGENTS.md](templates/coordinator/AGENTS.md) goes in the coordinator's own workspace. It covers planning, dependency checks, parallel dispatch, recovery and closure.
+- [Project AGENTS.md](templates/project/AGENTS.md) goes at the target repository root. It gives every participant the same rules for claiming work, recording evidence and reviewing changes.
+
+Copy either file from this checkout. If the destination already has instructions, merge the relevant sections and keep its project-specific rules. Keep private coordinator instructions outside the shared project directory.
+
+```sh
+# Set COORDINATOR_DIR and PROJECT_DIR to existing directories first.
+cp -n templates/coordinator/AGENTS.md "${COORDINATOR_DIR:?}/AGENTS.md"
+cp -n templates/project/AGENTS.md "${PROJECT_DIR:?}/AGENTS.md"
+```
+
+Use the same room and absolute database path across worktrees. Supply credentials separately for each seat. The templates describe operating rules for agents. Use your launcher and CI for automated enforcement.
 
 ## Quickstart
 
