@@ -124,7 +124,11 @@ wake-ups, `owned_paths` post-exit checks, and raw-log memory in
 ## Monitor and recover
 
 A running process shows liveness. Measure progress through verified results,
-resolved blockers and completed deliverables. On repeated failure, identify
+resolved blockers and completed deliverables. Never hold a single shell call
+sleeping longer than 120 seconds (long `sleep` calls drop sandbox HTTP with
+`fetch failed`); poll in short intervals or rely on scheduled ticks, and read
+worker state through `ledger squad status`, `logs`, and `report` rather than
+ad-hoc `cat state/*.json` or `ps aux` scripts. On repeated failure, identify
 the failing condition before retrying. Respect project retry budgets.
 When a dependency reopens, pause affected work, preserve changes, reassess
 evidence and refresh the graph. Continue unaffected work.

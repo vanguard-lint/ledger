@@ -47,7 +47,7 @@ When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evide
    - **Coding repos (git worktrees):** `ledger squad spawn --ledger <id> --seat <node> --worktree <dir> --model <provider/model> --role worker|writer|auditor --item <code> --brief "<task>"`
    - **Non-git research / writing workspaces:** add `--allow-non-git` (or `--workspace <dir> --allow-non-git`).
    - **Room-scoped leader / observer:** `--role leader|observer` may omit `--item`; execution roles MUST bind to `--item <code>` (automatically enforcing `blocked_by`, `owned_paths`, `max_wip_per_node`, `requires_review`, and self-review prohibition).
-   - **Monitor, inspect & search memory:** use `ledger squad status`, `ledger squad logs`, `ledger squad report`, `ledger squad resume [--clean-reset]`, and `ledger squad log describe|search|query|append` (raw-log memory in `.ledger/squad/events.sqlite`, zero repo pollution).
+   - **Monitor, inspect & search memory:** use `ledger squad status`, `ledger squad logs`, `ledger squad report`, `ledger squad resume [--clean-reset]`, and `ledger squad log describe|search|query|append` (raw-log memory in `.ledger/squad/events.sqlite`, zero repo pollution). Never hold a single shell call sleeping `>120s` (poll in short intervals or scheduled ticks) and never read `.ledger/` files directly from inside a worker worktree.
 9. **Verify replay**: run `ledger room replay --ledger <id>` after workflow completion to confirm `ledger_event` reproduces `ledger_item` identically.
 
 ## Guardrails

@@ -172,7 +172,7 @@ function composePrompt({
       `Ledger DB: ${dbPath} | Event Journal: ${eventsDbPath}`,
       'Seat secret env: $LEDGER_SEAT_SECRET (already exported)',
       '',
-      'Use the log tools to find relevant information in your event history:',
+      'Use the log tools to find relevant information in your event history (NEVER use file read/write tools on `.ledger/` outside your worktree — use the CLI below only):',
       `- \`ledger squad log describe --db "${dbPath}"\` (discover event types; add \`--type <T>\` for field kinds & samples)`,
       `- \`ledger squad log search --db "${dbPath}" --query "<FTS5>"\` (BM25 search across ledger decisions, reviews, reports, errors, and notes)`,
       `- \`ledger squad log query --db "${dbPath}" --sql "SELECT ... FROM events ..."\` (read-only SQL over full event history)`,
@@ -193,6 +193,7 @@ function composePrompt({
       `- Work strictly inside ${worktree}. Do not edit files outside it.`,
       `- Allowed paths (owned_paths): ${scopeText}. Edits outside owned_paths fail post-exit verification.`,
       '- Do not start unrelated tasks or weaken CI/lint gates.',
+      '- Delete any temporary scratch or probe files before finishing so `git status` stays clean.',
       '- Do NOT create report or memory markdown files inside the git repository; write your report ONLY to the exact path in LAYER 4.',
     ].join('\n')
   );
@@ -287,7 +288,7 @@ function composeRearmPrompt({
   }
   lines.push(
     '',
-    'Use the log tools to find relevant information in your event history if needed:',
+    'Use the log tools to find relevant information in your event history if needed (NEVER use file read/write tools on `.ledger/` outside your worktree):',
     `- \`ledger squad log search --db "${dbPath}" --query "<terms>"\``,
     '',
     'Action required:',
