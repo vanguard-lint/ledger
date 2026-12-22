@@ -586,3 +586,70 @@ test('fallback model retry on 429, fail-fast AUTH_ERROR, and clean squad stop', 
   assert.equal(stopped.ok, true);
   assert.equal(stopped.state, 'STOPPED');
 });
+
+test('non-git workspace fails without --allow-non-git and succeeds with --allow-non-git', async () => {
+  const tmp = mkTmpDir('ledger-squad-nongit-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const ws = path.join(tmp, 'research-notes');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  const { ledger } = createRoomWithItems(dbPath, {
+    items: [{ code: 'ITEM-1', title: 'Write chapter 1' }],
+  });
+
+  const mockScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    fs.writeFileSync(path.join(process.cwd(), 'ch01.md'), '# Chapter 1\\nContent\\n');
+    fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Chapter 1 Report\\n\`\`\`json\\n{"status":"DONE","summary":"wrote ch01.md"}\\n\`\`\`\\n');
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = mockScript;
+
+  // Without allowNonGit -> rejected
+  await assert.rejects(
+    () =>
+      squadSpawn({
+        dbPath,
+        ledgerId: ledger.ledger_id,
+        seat: 'researcher-1',
+        worktree: ws,
+        model: 'mock/v1',
+        runnerName: 'mock',
+        role: 'worker',
+        itemRef: 'ITEM-1',
+        ensureSkill: 'off',
+        homeDir: fakeHome,
+        binPath: BIN_PATH,
+      }),
+    /not a git worktree/
+  );
+
+  // With allowNonGit -> succeeds, updates item to done, indexes report in log-search
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'researcher-1',
+    worktree: ws,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'worker',
+    itemRef: 'ITEM-1',
+    allowNonGit: true,
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const res = await waitForTerminal(dbPath, ledger.ledger_id, 'researcher-1');
+  assert.equal(res.state, 'DONE');
+  assert.equal(fs.existsSync(path.join(ws, 'ch01.md')), true);
+
+  const search = squadLogSearch({ dbPath, query: 'ch01' });
+  assert.ok(search.hits.length >= 1);
+});
+

@@ -43,7 +43,7 @@ ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m>
                     [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2]
                     [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off]
                     [--ttl 1800] [--idle-max 900] [--max-runtime 3600]
-                    [--isolated-target] [--release-seat] [--db <path>]
+                    [--allow-non-git] [--isolated-target] [--release-seat] [--db <path>]
 ledger squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]
 ledger squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]
 ledger squad report --ledger <id> --seat <node> [--run <run_id>] [--json]

@@ -151,6 +151,9 @@ function runGit(worktree, args) {
 }
 
 function getGitInfo(worktree) {
+  if (!fs.existsSync(path.join(worktree, '.git'))) {
+    return { isRepo: false, branch: null, headSha: null, dirtyFiles: [] };
+  }
   const inside = runGit(worktree, ['rev-parse', '--is-inside-work-tree']);
   if (!inside.ok || inside.stdout !== 'true') {
     return { isRepo: false, branch: null, headSha: null, dirtyFiles: [] };
@@ -352,6 +355,7 @@ async function squadSpawn(opts) {
     ensureSkill = 'auto',
     idleMaxSec = 900,
     maxRuntimeSec = 3600,
+    allowNonGit = false,
     isolatedTarget = false,
     releaseSeatOnExit = false,
     outputFormat = 'json',
@@ -369,8 +373,11 @@ async function squadSpawn(opts) {
     throw new LedgerError(ERROR_CODES.NOT_FOUND, `worktree does not exist: ${absWorktree}`);
   }
   const git = getGitInfo(absWorktree);
-  if (!git.isRepo) {
-    throw new LedgerError(ERROR_CODES.INVALID_INPUT, `not a git worktree: ${absWorktree}`);
+  if (!git.isRepo && !allowNonGit) {
+    throw new LedgerError(
+      ERROR_CODES.INVALID_INPUT,
+      `not a git worktree: ${absWorktree} (pass --allow-non-git for non-git research/writing workspaces)`
+    );
   }
 
   const runner = getRunner(runnerName);
@@ -662,6 +669,8 @@ async function squadSpawn(opts) {
     ttl_sec: Number(ttlSec) || 1800,
     idle_max_sec: Number(idleMaxSec) || 900,
     max_runtime_sec: Number(maxRuntimeSec) || 3600,
+    allow_non_git: Boolean(allowNonGit),
+    is_git_repo: Boolean(git.isRepo),
     isolated_target: Boolean(isolatedTarget),
     release_seat_on_exit: Boolean(releaseSeatOnExit),
     env_file: envFile ? path.resolve(envFile) : null,
@@ -1010,9 +1019,9 @@ async function squadRunSupervisor(statePath) {
     const rep = readReportFile(st.report_path, dirs.reportsDir);
     st.report_sha256 = rep.sha256;
 
-    const changedFiles = getChangedFilesSince(st.worktree, st.base_sha);
+    const changedFiles = st.is_git_repo ? getChangedFilesSince(st.worktree, st.base_sha) : [];
     const outOfScope =
-      st.owned_paths && st.owned_paths.length > 0
+      st.is_git_repo && st.owned_paths && st.owned_paths.length > 0
         ? changedFiles.filter((f) => !pathMatchesOwned(f, st.owned_paths))
         : [];
     st.out_of_scope_files = outOfScope;
@@ -1443,7 +1452,7 @@ async function squadResume({
     throw new LedgerError(ERROR_CODES.CONFLICT, `seat "${seat}" is still running; stop it before resume`);
   }
 
-  if (cleanReset) {
+  if (cleanReset && prev.is_git_repo !== false) {
     runGit(prev.worktree, ['checkout', '--', '.']);
     runGit(prev.worktree, ['clean', '-fd']);
   }
@@ -1494,6 +1503,7 @@ async function squadResume({
     maxRearms: prev.max_rearms,
     idleMaxSec: prev.idle_max_sec,
     maxRuntimeSec: prev.max_runtime_sec,
+    allowNonGit: Boolean(prev.allow_non_git),
     isolatedTarget: prev.isolated_target,
     releaseSeatOnExit: prev.release_seat_on_exit,
     outputFormat: prev.output_format,

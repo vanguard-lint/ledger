@@ -103,6 +103,24 @@ The coordinator delegates implementation and environment repairs. Inspect
 diagnostics and verify results without taking over the assigned work. When
 capacity is unavailable, keep the item ready and record the constraint.
 
+When `opencode` is installed in the runtime, dispatch workers and independent
+reviewers through `ledger squad spawn` instead of ad-hoc background shell
+wrappers or overflowing harness subagent limits:
+
+```sh
+ledger squad spawn --db "$DB" --ledger "$ROOM" --seat <node> \
+  --worktree <path> --model <provider/model> --role <role> --item <code> \
+  --brief "<deliverable + verification>" [--allow-non-git]
+ledger squad status --db "$DB" --ledger "$ROOM"
+ledger squad report --db "$DB" --ledger "$ROOM" --seat <node>
+ledger squad log search --db "$DB" --query "<FTS5 terms>"
+```
+
+`ledger squad` handles detached supervision, automatic seat TTL renewal while
+output advances, mandatory report verdict verification with bounded re-arm
+wake-ups, `owned_paths` post-exit checks, and raw-log memory in
+`.ledger/squad/events.sqlite` without polluting the repository.
+
 ## Monitor and recover
 
 A running process shows liveness. Measure progress through verified results,
