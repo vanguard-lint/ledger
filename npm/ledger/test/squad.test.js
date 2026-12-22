@@ -653,3 +653,53 @@ test('non-git workspace fails without --allow-non-git and succeeds with --allow-
   assert.ok(search.hits.length >= 1);
 });
 
+test('supervisor auto-harvests report and verdict from final NDJSON assistant message without out-of-worktree writes', async () => {
+  const tmp = mkTmpDir('ledger-squad-harvest-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const wt = path.join(tmp, 'wt');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  initGitRepo(wt);
+
+  const { ledger } = createRoomWithItems(dbPath, {
+    items: [{ code: 'ITEM-1', title: 'Emit report in final message', owned_paths: ['src/'] }],
+  });
+
+  // Worker writes ZERO report files; emits markdown + JSON verdict in NDJSON text event
+  const harvestScript = writeMockRunner(
+    tmp,
+    `
+    const finalMsg = '# Final Report\\n\\nAll checks verified.\\n\\n\`\`\`json\\n{"status":"DONE","commit_sha":null,"summary":"harvested from stdout NDJSON","evidence":["cargo test ok"]}\\n\`\`\`';
+    console.log(JSON.stringify({ type: 'text', part: { type: 'text', text: finalMsg } }));
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = harvestScript;
+
+  await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-harvest',
+    worktree: wt,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'writer',
+    itemRef: 'ITEM-1',
+    maxRearms: 0,
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+
+  const res = await waitForTerminal(dbPath, ledger.ledger_id, 'w-harvest');
+  assert.equal(res.state, 'DONE');
+  assert.equal(res.dirty, 0);
+
+  const rep = squadReport({ dbPath, seat: 'w-harvest' });
+  assert.equal(rep.status, 'DONE');
+  assert.equal(rep.verdict.summary, 'harvested from stdout NDJSON');
+
+  const search = squadLogSearch({ dbPath, query: 'harvested', type: 'ReportRecorded' });
+  assert.ok(search.hits.length >= 1);
+});
+
+

@@ -21,6 +21,7 @@ const {
 const {
   stripAnsi,
   validateReportPath,
+  parseReportVerdict,
   readReportFile,
   composePrompt,
   composeRearmPrompt,
@@ -805,6 +806,8 @@ async function squadRunSupervisor(statePath) {
     let lastOutputMs = Date.now();
     let tailBuf = '';
     let plainBuf = '';
+    let plainStdoutAll = '';
+    const assistantTexts = [];
     let killedByGuard = null;
 
     const flushPlainChunk = (streamName) => {
@@ -856,6 +859,10 @@ async function squadRunSupervisor(statePath) {
       for (const line of lines) {
         const parsed = runner.parseLine ? runner.parseLine(line) : null;
         if (parsed && parsed.text) {
+          if (parsed.kind === 'text') {
+            assistantTexts.push(parsed.text);
+            if (assistantTexts.length > 50) assistantTexts.shift();
+          }
           chunkSeq += 1;
           appendJournalEvent(dirs, {
             type: 'TurnOutput',
@@ -870,6 +877,9 @@ async function squadRunSupervisor(statePath) {
             text: redactSecrets(stripAnsi(parsed.text)).slice(0, 16384),
           });
         } else if (line.trim()) {
+          if (streamName === 'stdout') {
+            plainStdoutAll = (plainStdoutAll + `${line}\n`).slice(-65536);
+          }
           plainBuf += `${line}\n`;
           if (Buffer.byteLength(plainBuf, 'utf8') >= 16384) {
             flushPlainChunk(streamName);
@@ -1015,7 +1025,28 @@ async function squadRunSupervisor(statePath) {
       return;
     }
 
-    // 5. Clean exit (code === 0): verify report, verdict, dirty files, owned_paths, required_for_done
+    // 5. Clean exit (code === 0): harvest final assistant message if report file not written directly,
+    //    then verify report, verdict, dirty files, owned_paths, required_for_done
+    const safeReportPath = validateReportPath(st.report_path, dirs.reportsDir);
+    const hasDirectReport =
+      fs.existsSync(safeReportPath) && fs.readFileSync(safeReportPath, 'utf8').trim().length >= 10;
+    if (!hasDirectReport) {
+      const candidates = [];
+      if (assistantTexts.length > 0) {
+        candidates.push(assistantTexts[assistantTexts.length - 1]);
+        if (assistantTexts.length > 1) candidates.push(assistantTexts.join('\n\n'));
+      }
+      if (plainStdoutAll.trim()) candidates.push(plainStdoutAll);
+      for (const rawCandidate of candidates) {
+        const cleaned = redactSecrets(stripAnsi(rawCandidate)).trim();
+        if (parseReportVerdict(cleaned).valid) {
+          fs.mkdirSync(path.dirname(safeReportPath), { recursive: true });
+          fs.writeFileSync(safeReportPath, cleaned + '\n', 'utf8');
+          break;
+        }
+      }
+    }
+
     const rep = readReportFile(st.report_path, dirs.reportsDir);
     st.report_sha256 = rep.sha256;
 

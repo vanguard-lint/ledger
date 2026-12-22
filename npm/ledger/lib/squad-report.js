@@ -230,15 +230,14 @@ function composePrompt({
 
   // LAYER 4 — MANDATORY OUTPUT & REPORT CONTRACT
   const reviewField =
-    role === 'reviewer'
+    role === 'reviewer' || role === 'auditor'
       ? ',\n  "review_verdict": "approve | reject"'
       : '';
   parts.push(
     [
       '[LAYER 4 — MANDATORY OUTPUT & REPORT CONTRACT]',
-      `Before exiting, you MUST write a concise markdown report to: ${reportPath}`,
-      '',
-      'End the report with ONE fenced ```json block containing your machine-readable verdict:',
+      'Do NOT attempt to write report files outside your worktree (runners like opencode block writes outside cwd).',
+      `Instead, end your final assistant response with a concise markdown report containing ONE fenced \`\`\`json verdict block (the supervisor automatically harvests and persists it to ${reportPath}):`,
       '```json',
       '{',
       '  "status": "DONE | DONE_WITH_CONCERNS | BLOCKED | NEEDS_CONTEXT",',
@@ -249,7 +248,7 @@ function composePrompt({
       `  "blocker": null${reviewField}`,
       '}',
       '```',
-      'Skipping this report or omitting the ```json verdict block triggers an automatic wake-up (re-arm).',
+      'Omitting the ```json verdict block in your final response triggers an automatic wake-up (re-arm).',
     ].join('\n')
   );
 
@@ -294,7 +293,7 @@ function composeRearmPrompt({
     'Action required:',
     '1. Inspect your current worktree (`git status`, `git diff`) — do NOT redo completed work.',
     '2. Fix the issue above (commit/clean dirty files, revert out-of-scope edits, or fill required fields) OR honestly declare BLOCKED / NEEDS_CONTEXT.',
-    `3. Write your final markdown report with the mandatory \`\`\`json verdict block to: ${reportPath}`
+    `3. End your final assistant response with the concise markdown report and the mandatory \`\`\`json verdict block (do NOT write outside your worktree; the supervisor saves it automatically to ${reportPath}).`
   );
   if (logTail && logTail.trim()) {
     lines.push('', 'Last log lines:', logTail.trim());

@@ -79,7 +79,7 @@ ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] 
    and the 4 `ledger squad log` commands (`describe`, `search`, `query`, `append`).
 2. **Role & Scope:** stay inside `<worktree>`, respect `owned_paths`, never weaken lint/CI, never create report/memory files inside the git tree.
 3. **Task Brief & Inbox:** `--brief`/`--prompt-file`, bound item details, unread `ledger_message` items, compact `room summary`, and (on resume) Resume Handoff Block.
-4. **Mandatory Report & Verdict Contract:** write markdown report to `<abs_report_path>` (`.ledger/squad/reports/<seat>--<run_id>.md`) ending with one fenced ```` ```json ```` block:
+4. **Mandatory Report & Verdict Contract:** end your final response with a concise markdown report and ONE fenced ```` ```json ```` block (do NOT write files outside `<worktree>` — `_run` automatically harvests the final assistant message and persists it to `.ledger/squad/reports/<seat>--<run_id>.md`; direct writes to `LEDGER_REPORT_PATH` remain supported if allowed):
    `{ "status": "DONE|DONE_WITH_CONCERNS|BLOCKED|NEEDS_CONTEXT", "commit_sha": "...", "summary": "...", "evidence": [...], "concerns": [...], "blocker": null, "review_verdict": "approve|reject" }`.
 5. **Skill Fallback (conditional):** omitted if `<worktree>/.agents/skills/ledger/SKILL.md` or `~/.agents/skills/ledger/SKILL.md` exists; auto-installs bundled skill offline to `~/.agents/skills/ledger/` via `lib/skill.js` (`--ensure-skill auto`, zero repo pollution); injects here only if `$HOME` is read-only.
 
