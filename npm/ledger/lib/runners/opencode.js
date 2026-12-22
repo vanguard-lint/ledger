@@ -54,19 +54,36 @@ function extractTextFromJsonEvent(obj) {
   return null;
 }
 
+let _cachedHelp = null;
+function opencodeHelpFlags(bin) {
+  if (_cachedHelp !== null) return _cachedHelp;
+  const res = spawnSync(bin, ['run', '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const text = `${res.stdout || ''}\n${res.stderr || ''}`;
+  _cachedHelp = {
+    hasAuto: /--auto\b/.test(text),
+    hasFile: /--file\b/.test(text),
+  };
+  return _cachedHelp;
+}
+
 module.exports = {
   name: 'opencode',
   binary: 'opencode',
   resolveBinary: resolveOpencodeBinary,
   buildArgs({ model, promptFile, promptText, outputFormat }) {
-    const args = ['run', '--auto'];
+    const bin = resolveOpencodeBinary();
+    const caps = opencodeHelpFlags(bin);
+    const args = ['run'];
+    if (caps.hasAuto) args.push('--auto');
     if (outputFormat === 'text') {
       args.push('--print-logs');
     } else {
       args.push('--format', 'json');
     }
     args.push('-m', model);
-    if (promptFile) {
+    // On Windows, pass --file to avoid Win32 32KB argv/quoting limits;
+    // on POSIX, pass promptText inline so opencode never rejects out-of-worktree --file paths.
+    if (process.platform === 'win32' && promptFile && caps.hasFile) {
       args.push('--file', promptFile, 'Follow all instructions in the attached prompt file.');
     } else {
       args.push(promptText);

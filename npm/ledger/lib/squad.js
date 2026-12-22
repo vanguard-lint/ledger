@@ -28,7 +28,7 @@ const {
 } = require('./squad-report');
 
 const ROOM_SCOPED_ROLES = new Set(['leader', 'observer', 'planner']);
-const REVIEW_ROLES = new Set(['reviewer', 'auditor']);
+const REVIEW_ROLES = new Set(['reviewer', 'auditor', 'judge']);
 
 function squadDirs(dbPath) {
   const absDb = path.resolve(dbPath);
@@ -790,6 +790,7 @@ async function squadRunSupervisor(statePath) {
     const childEnv = {
       ...process.env,
       ...envFromFile,
+      PWD: st.worktree,
       LEDGER_SEAT_SECRET: seatSecret,
       LEDGER_REPORT_PATH: st.report_path,
       LEDGER_EVENTS_DB: st.events_db_path,
@@ -1081,7 +1082,7 @@ async function squadRunSupervisor(statePath) {
     let exhaustedState = 'GIVEUP_NO_REPORT';
 
     if (!rep.exists || !rep.parsed.valid) {
-      rearmReason = `exited 0 without writing a valid terminal report to ${st.report_path} (${rep.parsed.error})`;
+      rearmReason = `exited 0 without a valid terminal report verdict in the final assistant response (${rep.parsed.error})`;
       exhaustedState = 'GIVEUP_NO_REPORT';
     } else if (outOfScope.length > 0) {
       rearmReason = `edited files outside owned_paths: ${outOfScope.join(', ')}`;
