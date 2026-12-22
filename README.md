@@ -70,6 +70,7 @@ In a fresh sandbox, agents running `ledger --help` are directed to `ledger skill
 
 - [Coordinator AGENTS.md](templates/coordinator/AGENTS.md) goes in the coordinator's own workspace. It covers planning, dependency checks, parallel dispatch, recovery and closure.
 - [Project AGENTS.md](templates/project/AGENTS.md) goes at the target repository root. It gives every participant the same rules for claiming work, recording evidence and reviewing changes.
+- [Supervisor AGENTS.md](templates/supervisor/AGENTS.md) defines the independent oversight role watching an orchestrator on the human's behalf (intent alignment, irreversible risk, evidence over narration, and escalation).
 
 Copy either file from this checkout. If the destination already has instructions, merge the relevant sections and keep its project-specific rules. Keep private coordinator instructions outside the shared project directory.
 
