@@ -67,6 +67,8 @@ function parseReportVerdict(markdownText) {
                 : null,
             ext: parsed.ext && typeof parsed.ext === 'object' ? parsed.ext : null,
           };
+          // Kept off JSON output; lets squad find required columns placed beside `ext`.
+          Object.defineProperty(lastValid, 'raw', { value: parsed, enumerable: false });
         }
       }
     } catch {
@@ -233,6 +235,10 @@ function composePrompt({
     role === 'reviewer' || role === 'auditor' || role === 'judge'
       ? ',\n  "review_verdict": "approve | reject"'
       : '';
+  const extField =
+    requiredColumns && requiredColumns.length > 0
+      ? `,\n  "ext": { ${requiredColumns.map((k) => `"${k}": "<required for DONE>"`).join(', ')} }`
+      : '';
   parts.push(
     [
       '[LAYER 4 — MANDATORY OUTPUT & REPORT CONTRACT]',
@@ -245,7 +251,7 @@ function composePrompt({
       '  "summary": "<1-3 sentence factual summary>",',
       '  "evidence": ["<exact verification commands and pass/fail results>"],',
       '  "concerns": [],',
-      `  "blocker": null${reviewField}`,
+      `  "blocker": null${reviewField}${extField}`,
       '}',
       '```',
       'Omitting the ```json verdict block in your final response triggers an automatic wake-up (re-arm).',
@@ -285,7 +291,9 @@ function composeRearmPrompt({
     lines.push(`Out-of-scope files (violate owned_paths): ${outOfScopeFiles.join(', ')}`);
   }
   if (missingColumns && missingColumns.length) {
-    lines.push(`Missing required_for_done columns: ${missingColumns.join(', ')}`);
+    lines.push(
+      `Missing required_for_done columns: ${missingColumns.join(', ')} — put them in the verdict's "ext" object`
+    );
   }
   // A re-arm starts a fresh model session, so the original task must travel with it.
   if (briefText && briefText.trim()) {

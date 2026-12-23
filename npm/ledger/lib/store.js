@@ -2876,7 +2876,10 @@ class LedgerStore {
         }
         for (const field of Object.keys(set)) {
           if (!ALLOWED_SET_FIELDS.has(field)) {
-            throw new LedgerError(ERROR_CODES.INVALID_INPUT, `unsupported set field "${field}"`);
+            const hint = this._getColumnsMap(ledger_id).has(field)
+              ? `; "${field}" is a custom column, pass it as set.ext.${field}`
+              : '';
+            throw new LedgerError(ERROR_CODES.INVALID_INPUT, `unsupported set field "${field}"${hint}`);
           }
         }
         if (expected_version !== item.version) {

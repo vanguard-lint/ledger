@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
 const { spawn, spawnSync } = require('node:child_process');
 const { LedgerStore } = require('./store');
 const { generateUlid } = require('./ulid');
@@ -294,6 +295,26 @@ function appendJournalEvent(dirs, event) {
   } finally {
     journal.close();
   }
+}
+
+/** Supervisor-side journaling: a busy or failing event log must never take the worker down. */
+function tryJournal(dirs, st, event) {
+  try {
+    return appendJournalEvent(dirs, event);
+  } catch (err) {
+    st.journal_errors = (st.journal_errors || 0) + 1;
+    st.last_journal_error = err.message;
+    return null;
+  }
+}
+
+/** Required columns are accepted from `ext` or, since models often flatten it, from the verdict's top level. */
+function verdictExt(verdict, requiredColumns) {
+  const ext = {};
+  for (const key of requiredColumns || []) {
+    if (verdict && verdict.raw && verdict.raw[key] !== undefined) ext[key] = verdict.raw[key];
+  }
+  return { ...ext, ...((verdict && verdict.ext) || {}) };
 }
 
 function syncMemoryFromLedger(dirs) {
@@ -755,6 +776,36 @@ async function squadSpawn(opts) {
  * verifies report + owned_paths + required_for_done, and runs bounded re-arms.
  */
 async function squadRunSupervisor(statePath) {
+  // The supervisor is detached with no stdio, so an escaped error would otherwise vanish without a trace.
+  const onFatal = async (err) => {
+    try {
+      const st = readJsonSafe(statePath);
+      if (st && !st.ended_at) {
+        st.reason = `supervisor error: ${(err && err.message) || err}`;
+        st.failure_class = 'SUPERVISOR_ERROR';
+        if (st.worker_pid) await killProcessTree(st.worker_pid, st.worker_pgid, 2000);
+        const dirty = getGitInfo(st.worktree).dirtyFiles.length > 0;
+        const secretFile = path.join(squadDirs(st.db_path).secretsDir, `${st.seat}.secret`);
+        const secret = fs.existsSync(secretFile) ? fs.readFileSync(secretFile, 'utf8').trim() : '';
+        finalizeState(squadDirs(st.db_path), statePath, st, dirty ? 'DEAD_DIRTY' : 'STOPPED', secret);
+      }
+    } finally {
+      process.exit(1);
+    }
+  };
+  process.once('uncaughtException', onFatal);
+  process.once('unhandledRejection', onFatal);
+  try {
+    await runSupervisorLoop(statePath);
+  } catch (err) {
+    await onFatal(err);
+  } finally {
+    process.removeListener('uncaughtException', onFatal);
+    process.removeListener('unhandledRejection', onFatal);
+  }
+}
+
+async function runSupervisorLoop(statePath) {
   let st = readJsonSafe(statePath);
   if (!st) throw new Error(`squad state not found: ${statePath}`);
   const dirs = squadDirs(st.db_path);
@@ -817,7 +868,7 @@ async function squadRunSupervisor(statePath) {
       plainBuf = '';
       if (!clean.trim()) return;
       chunkSeq += 1;
-      appendJournalEvent(dirs, {
+      tryJournal(dirs, st, {
         type: 'TurnOutput',
         ledger_id: st.ledger_id,
         seat: st.seat,
@@ -848,17 +899,18 @@ async function squadRunSupervisor(statePath) {
     st.last_output_at = new Date(lastOutputMs).toISOString();
     writeJsonAtomic(statePath, st);
 
-    let lineRemainder = '';
+    // Per-stream decoding: chunks may split a UTF-8 character or interleave stdout with stderr.
+    const lineRemainder = { stdout: '', stderr: '' };
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     const handleChunk = (streamName, chunk) => {
-      const str = chunk.toString('utf8');
+      const str = decoders[streamName].write(chunk);
       lastOutputMs = Date.now();
       logStream.write(str);
       tailBuf = (tailBuf + str).slice(-8192);
 
       // Parse NDJSON if runner emits structured lines; else accumulate plain text
-      lineRemainder += str;
-      const lines = lineRemainder.split(/\r?\n/);
-      lineRemainder = lines.pop() || '';
+      const lines = (lineRemainder[streamName] + str).split(/\r?\n/);
+      lineRemainder[streamName] = lines.pop() || '';
       for (const line of lines) {
         const parsedLine = runner.parseLine ? runner.parseLine(line) : null;
         // A runner may map one line to several events; [] means recognized but not worth recording.
@@ -870,7 +922,7 @@ async function squadRunSupervisor(statePath) {
             if (assistantTexts.length > 50) assistantTexts.shift();
           }
           chunkSeq += 1;
-          appendJournalEvent(dirs, {
+          tryJournal(dirs, st, {
             type: 'TurnOutput',
             ledger_id: st.ledger_id,
             seat: st.seat,
@@ -942,9 +994,9 @@ async function squadRunSupervisor(statePath) {
 
     clearInterval(flushTimer);
     clearInterval(heartbeatTimer);
-    if (lineRemainder.trim()) {
-      plainBuf += `${lineRemainder}\n`;
-      lineRemainder = '';
+    for (const streamName of ['stdout', 'stderr']) {
+      // An unterminated last line still goes through the runner's parser.
+      if (lineRemainder[streamName].trim()) handleChunk(streamName, Buffer.from('\n'));
     }
     flushPlainChunk('mixed');
     await new Promise((resolve) => logStream.end(resolve));
@@ -961,7 +1013,7 @@ async function squadRunSupervisor(statePath) {
     const failureClass = killedByGuard || runner.classifyFailure(cleanTail, exitInfo.code, exitInfo.signal);
     st.failure_class = failureClass;
 
-    appendJournalEvent(dirs, {
+    tryJournal(dirs, st, {
       type: 'TurnExited',
       ledger_id: st.ledger_id,
       seat: st.seat,
@@ -1005,7 +1057,7 @@ async function squadRunSupervisor(statePath) {
 
     // 3. Stall / Timeout -> re-arm if budget remains
     if (killedByGuard === 'STALLED' || killedByGuard === 'TIMED_OUT') {
-      appendJournalEvent(dirs, {
+      tryJournal(dirs, st, {
         type: 'SeatStalled',
         ledger_id: st.ledger_id,
         seat: st.seat,
@@ -1075,7 +1127,7 @@ async function squadRunSupervisor(statePath) {
       const store = new LedgerStore(dirs.dbPath);
       try {
         const { item } = resolveItem(store, st.ledger_id, st.item_id);
-        const mergedExt = { ...(item.ext || {}), ...((rep.parsed.verdict && rep.parsed.verdict.ext) || {}) };
+        const mergedExt = { ...(item.ext || {}), ...verdictExt(rep.parsed.verdict, st.required_columns) };
         missingCols = st.required_columns.filter(
           (k) => mergedExt[k] === undefined || mergedExt[k] === null || mergedExt[k] === ''
         );
@@ -1104,6 +1156,7 @@ async function squadRunSupervisor(statePath) {
       exhaustedState = 'GIVEUP_NO_REPORT';
     }
 
+    st.reason = rearmReason;
     if (rearmReason) {
       if (st.rearm_count < st.max_rearms) {
         currentPromptPath = triggerRearm(dirs, statePath, st, {
@@ -1124,7 +1177,7 @@ async function squadRunSupervisor(statePath) {
     st.report_status = verdict.status;
     st.report_verdict = verdict;
 
-    appendJournalEvent(dirs, {
+    tryJournal(dirs, st, {
       type: 'ReportRecorded',
       ledger_id: st.ledger_id,
       seat: st.seat,
@@ -1173,7 +1226,7 @@ function triggerRearm(dirs, statePath, st, details) {
     briefText: st.brief_text,
   });
   fs.writeFileSync(rearmPromptPath, content, 'utf8');
-  appendJournalEvent(dirs, {
+  tryJournal(dirs, st, {
     type: 'RearmTriggered',
     ledger_id: st.ledger_id,
     seat: st.seat,
@@ -1211,7 +1264,8 @@ function syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret) {
     } else if (st.item_id && !REVIEW_ROLES.has(st.role)) {
       // 2. Execution role updates ledger_item
       const setObj = {};
-      const setExt = verdict.ext && typeof verdict.ext === 'object' ? verdict.ext : undefined;
+      const setExt = verdictExt(verdict, st.required_columns);
+      if (Object.keys(setExt).length > 0) setObj.ext = setExt;
 
       if (verdict.status === 'DONE' || verdict.status === 'DONE_WITH_CONCERNS') {
         if (st.requires_review) {
@@ -1230,7 +1284,7 @@ function syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret) {
         setObj.status = 'blocked';
       }
 
-      if (Object.keys(setObj).length > 0 || setExt) {
+      if (Object.keys(setObj).length > 0) {
         try {
           const { item: curItem } = resolveItem(store, st.ledger_id, st.item_id);
           store.ledgerUpdateItem({
@@ -1239,15 +1293,15 @@ function syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret) {
             idempotency_key: `squad-finish-${st.run_id}`,
             item_id: st.item_id,
             expected_version: curItem.version,
-            ...(Object.keys(setObj).length > 0 ? { set: setObj } : {}),
-            ...(setExt ? { set_ext: setExt } : {}),
+            set: setObj,
             note: `${verdict.status}: ${verdict.summary || verdict.blocker || st.report_path}`.slice(
               0,
               1000
             ),
           });
-        } catch {
-          // ignore if item state changed concurrently
+        } catch (err) {
+          // The item may have changed concurrently; keep the worker's outcome but say why the board lags.
+          st.reason = `ledger item not updated: ${err.message}`;
         }
       }
     }
@@ -1307,7 +1361,11 @@ function finalizeState(dirs, statePath, st, finalState, seatSecret) {
       // ignore
     }
   }
-  syncMemoryFromLedger(dirs);
+  try {
+    syncMemoryFromLedger(dirs);
+  } catch {
+    // The next squad command syncs again.
+  }
 }
 
 function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format = 'table' }) {
@@ -1328,8 +1386,13 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
   }
 
   const now = Date.now();
-  const rows = states.map((st) => {
+  const rows = states.map((snapshot) => {
+    let st = snapshot;
     const live = isStateLive(st);
+    if (!live && !st.ended_at && st.state_path) {
+      // The supervisor may have finished between our read and the pid check.
+      st = readJsonSafe(st.state_path) || st;
+    }
     let logMtimeMs = 0;
     if (st.log_path && fs.existsSync(st.log_path)) {
       try {
@@ -1362,8 +1425,10 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
       head: git.headSha || '-',
       summary:
         (st.report_verdict && (st.report_verdict.summary || st.report_verdict.blocker)) ||
+        st.reason ||
         st.failure_class ||
         '-',
+      reason: st.reason || null,
       report_path: st.report_path,
       run_id: st.run_id,
     };

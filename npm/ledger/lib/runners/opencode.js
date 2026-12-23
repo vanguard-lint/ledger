@@ -41,6 +41,27 @@ function opencodeHelpFlags(bin) {
   return _cachedHelp;
 }
 
+/**
+ * Keep only lines that can describe a runner failure. NDJSON events other than
+ * `error` carry IDs, timestamps, and file contents whose digits or wording
+ * (`...e401b...`, "rate limit") must not decide the failure class.
+ */
+function errorLines(tail) {
+  return String(tail || '')
+    .split(/\r?\n/)
+    .filter((line, idx) => {
+      const text = line.trim();
+      if (!text.startsWith('{')) return !(idx === 0 && /\}$/.test(text)); // the tail may start mid-event
+      try {
+        const event = JSON.parse(text);
+        return !event.type || event.type === 'error';
+      } catch {
+        return !/^\{"type":"(?!error)/.test(text);
+      }
+    })
+    .join('\n');
+}
+
 module.exports = {
   name: 'opencode',
   binary: 'opencode',
@@ -75,10 +96,11 @@ module.exports = {
       return null;
     }
   },
-  classifyFailure(logTail, exitCode, signal) {
+  classifyFailure(rawTail, exitCode, signal) {
     if (exitCode === 0) return 'CLEAN_EXIT';
-    if (/429|rate.?limit|quota/i.test(logTail)) return 'RATE_LIMITED';
-    if (/401|403|unauthorized|invalid.?api.?key/i.test(logTail)) return 'AUTH_ERROR';
+    const logTail = errorLines(rawTail);
+    if (/(?<![\w-])429(?![\w-])|rate.?limit|quota/i.test(logTail)) return 'RATE_LIMITED';
+    if (/(?<![\w-])40[13](?![\w-])|unauthorized|invalid.?api.?key/i.test(logTail)) return 'AUTH_ERROR';
     if (/ModelUnavailable|not supported|model.*not found/i.test(logTail)) return 'MODEL_UNAVAILABLE';
     if (/context.*length|maximum context|token limit/i.test(logTail)) return 'CONTEXT_LIMIT';
     if (signal === 'SIGTERM' || signal === 'SIGKILL') return 'KILLED';

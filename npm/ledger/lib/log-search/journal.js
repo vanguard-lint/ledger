@@ -31,7 +31,9 @@ function openLogJournal(dbPath, options) {
   }
   const db = new DatabaseSync(dbPath === ':memory:' ? ':memory:' : dbPath);
   if (dbPath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    // Order matters: without a busy timeout, concurrent supervisors fail here with "database is locked".
+    db.exec('PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA journal_mode = WAL;');
   }
   db.exec(
     'CREATE TABLE IF NOT EXISTS events (position INTEGER PRIMARY KEY, recorded_at INTEGER, type TEXT, event TEXT NOT NULL, record TEXT NOT NULL)'
