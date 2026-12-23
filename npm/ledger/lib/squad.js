@@ -1122,6 +1122,7 @@ async function runSupervisorLoop(statePath) {
       item_code: st.item_code,
       run_id: st.run_id,
       attempt: st.attempt,
+      session_id: turnSessionId,
       model: activeModel,
       exit_code: exitInfo.code,
       signal: exitInfo.signal,

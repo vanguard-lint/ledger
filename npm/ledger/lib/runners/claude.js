@@ -1,6 +1,7 @@
 'use strict';
 
 const { resolveBinary } = require('./resolve-binary');
+const { clipHeadTail: clip } = require('./clip-output');
 
 const PERMISSION_MODES = ['acceptEdits', 'auto', 'dontAsk', 'plan', 'bypassPermissions'];
 const DEFAULT_ALLOWED_TOOLS = [
@@ -11,11 +12,6 @@ const DEFAULT_ALLOWED_TOOLS = [
   'Bash(git add *)',
   'Bash(git commit *)',
 ];
-
-function clip(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  return String(text ?? '').slice(0, 4096);
-}
 
 function describeBlock(block) {
   if (!block || typeof block !== 'object') return null;

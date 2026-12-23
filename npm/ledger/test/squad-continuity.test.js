@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { LedgerStore, squadSpawn, squadStatus, squadReport, squadResume, squadLogAppend } = require('../lib');
+const { LedgerStore, squadSpawn, squadStatus, squadReport, squadResume, squadLogAppend, squadLogQuery } = require('../lib');
 const { getRunner } = require('../lib/runners');
 
 const BIN_PATH = path.resolve(__dirname, '..', 'bin', 'ledger.js');
@@ -88,6 +88,8 @@ test('a timed-out worker continues its session with a full new time budget', asy
   assert.match(second.prompt, /KEEP-BRIEF-9/);
   assert.match(second.prompt, /FOUND-CAUSE-X/);
   assert.match(second.prompt, /4s time limit/);
+  const exits = squadLogQuery({ dbPath: ctx.dbPath, sql: "SELECT json_extract(event, '$.attempt') AS attempt, json_extract(event, '$.session_id') AS session FROM events WHERE type = 'TurnExited' ORDER BY position" });
+  assert.equal((JSON.stringify(exits).match(/ses_A/g) || []).length, 2);
 });
 
 test('wind-down lets the worker commit and hand over before the limit without using a re-arm', async () => {
@@ -163,6 +165,26 @@ test('runners read their session ID and continue it', () => {
   const opencode = getRunner('opencode');
   assert.equal(opencode.parseSessionId('{"type":"step_start","timestamp":1,"sessionID":"ses_d5ddf","part":{}}'), 'ses_d5ddf');
   assert.equal(opencode.parseSessionId('{"type":"x"}'), null);
+});
+
+test('long tool results keep their start and end in the event log', () => {
+  const output = `HEAD-MARK\n${'line\n'.repeat(3000)}TAIL-ERROR`;
+  // Shape captured from opencode 2.0.28, which repeats the output inside metadata.
+  const state = { status: 'completed', input: { command: 'cargo test' }, output, metadata: { metadata: { exit: 3 }, content: [{ type: 'text', text: output }] } };
+  const oc = getRunner('opencode').parseLine(JSON.stringify({ type: 'tool_use', part: { type: 'tool', tool: 'shell', state } }));
+  assert.equal(oc.kind, 'tool:shell');
+  const parsed = JSON.parse(oc.text);
+  assert.equal(parsed.exit, 3);
+  assert.match(parsed.input, /cargo test/);
+  const [cl] = getRunner('claude').parseLine(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: output }] } }));
+  for (const text of [oc.text, cl.text]) {
+    assert.match(text, /HEAD-MARK/);
+    assert.match(text, /TAIL-ERROR/);
+    assert.match(text, /chars omitted/);
+    assert.ok(text.length < 6000, `${text.length} chars`);
+  }
+  const failed = getRunner('opencode').parseLine(JSON.stringify({ type: 'tool_use', part: { tool: 'shell', state: { status: 'error', input: {}, error: 'BOOM' } } }));
+  assert.match(failed.text, /BOOM/);
 });
 
 test('an invalid --wind-down is rejected before a worker starts', async () => {

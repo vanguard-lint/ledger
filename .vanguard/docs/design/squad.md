@@ -122,6 +122,8 @@ _run Collector (in-process, zero shell)
 ```
 
 - **NDJSON mode (`opencode run --format json`):** each parsed event (tool call, assistant message, error, step finish) is normalized, secret-redacted, capped at `≤ 16 KB`, and appended as `TurnOutput` (`{ seat, run_id, attempt, kind, text }`).
+- **Tool results** keep about 4 KB: a quarter from the start and the rest from the end, where build errors usually are. The full output stays in `logs/<seat>.log`.
+- **Session lookup:** `TurnExited` records the turn's `session_id`; join it to `TurnOutput` on `run_id` and `attempt`.
 - **Plain-text fallback (`--print-logs` or other runners):** lines are buffered and flushed every `5s`, at `16 KB`, or on process exit (ANSI stripped, secrets redacted) — well below `log-search`'s `1 MB` `maxTextBytes` limit so huge build logs never break FTS5 indexing.
 
 ### 5.2 Unified Raw-Log Memory (`.ledger/squad/events.sqlite`)

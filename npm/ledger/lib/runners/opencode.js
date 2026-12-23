@@ -2,8 +2,23 @@
 
 const { spawnSync } = require('node:child_process');
 const { resolveBinary } = require('./resolve-binary');
+const { clipHeadTail } = require('./clip-output');
 
 const resolveOpencodeBinary = () => resolveBinary('opencode');
+
+/** opencode repeats a tool's output inside its metadata, so keep only the fields worth searching. */
+function describeToolPart(part) {
+  const { state } = part;
+  if (!state || typeof state !== 'object') return clipHeadTail(state || part.input || part);
+  const meta = state.metadata || {};
+  return JSON.stringify({
+    status: state.status,
+    input: state.input === undefined ? undefined : clipHeadTail(state.input, 1000),
+    exit: meta.exit ?? (meta.metadata && meta.metadata.exit),
+    output: state.output === undefined ? undefined : clipHeadTail(state.output, 3000),
+    error: state.error === undefined ? undefined : clipHeadTail(state.error, 1000),
+  });
+}
 
 function extractTextFromJsonEvent(obj) {
   if (!obj || typeof obj !== 'object') return null;
@@ -18,7 +33,7 @@ function extractTextFromJsonEvent(obj) {
     if (obj.part.tool) {
       return {
         kind: `tool:${obj.part.tool}`,
-        text: JSON.stringify(obj.part.state || obj.part.input || obj.part).slice(0, 4096),
+        text: describeToolPart(obj.part),
       };
     }
   }
