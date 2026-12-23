@@ -272,6 +272,8 @@ function composeRearmPrompt({
   logTail,
   reportPath,
   dbPath,
+  itemCode,
+  briefText,
 }) {
   const lines = [
     `[WAKE-UP / RE-ARM attempt ${attempt}/${maxRearms}]`,
@@ -284,6 +286,10 @@ function composeRearmPrompt({
   }
   if (missingColumns && missingColumns.length) {
     lines.push(`Missing required_for_done columns: ${missingColumns.join(', ')}`);
+  }
+  // A re-arm starts a fresh model session, so the original task must travel with it.
+  if (briefText && briefText.trim()) {
+    lines.push('', `Original task${itemCode ? ` (${itemCode})` : ''}:`, briefText.trim());
   }
   lines.push(
     '',

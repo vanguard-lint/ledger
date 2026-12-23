@@ -1169,6 +1169,8 @@ function triggerRearm(dirs, statePath, st, details) {
     logTail: details.logTail || '',
     reportPath: st.report_path,
     dbPath: st.db_path,
+    itemCode: st.item_code,
+    briefText: st.brief_text,
   });
   fs.writeFileSync(rearmPromptPath, content, 'utf8');
   appendJournalEvent(dirs, {

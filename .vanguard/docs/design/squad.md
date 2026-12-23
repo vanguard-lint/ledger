@@ -86,7 +86,7 @@ ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] 
 ### 4.2 Verdict Parsing & Bounded Re-Arm Loop
 
 - **Parser:** extracts last fenced ```` ```json ```` block; falls back to markdown-stripped `STATUS: <TOKEN>` (tolerates `**DONE**`, bullets).
-- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt up to `--max-rearms` (default `2`).
+- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt that repeats the original brief (each re-arm is a fresh model session) up to `--max-rearms` (default `2`).
 - **Fail-closed:** Exhausting `max_rearms` terminates as `GIVEUP_NO_REPORT` (or `SCOPE_VIOLATION` / `EXITED_DIRTY`) — never silently `DONE`.
 - **Unified states (`squad status`):** `RUNNING`, `IDLE_WARN`, `REARMING`, `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, `NEEDS_CONTEXT`, `GIVEUP_NO_REPORT`, `SCOPE_VIOLATION`, `STALLED`, `EXITED_DIRTY`, `DEAD_DIRTY`, `FAILED_AUTH`, `FAILED_QUOTA`, `CONTEXT_LIMIT`, `STOPPED`.
 

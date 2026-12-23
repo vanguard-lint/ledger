@@ -273,6 +273,11 @@ test('anti-giveup re-arm loop wakes up worker and fails closed on exhaustion', a
       console.log('Stopping early without report');
       process.exit(0);
     }
+    const prompt = fs.readFileSync(process.argv[3], 'utf8');
+    if (!prompt.includes('WAKE-UP') || !prompt.includes('KEEP-THIS-BRIEF-42')) {
+      console.log('re-arm prompt lost the original brief');
+      process.exit(0);
+    }
     fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Fixed\\n\`\`\`json\\n{"status":"DONE","summary":"finished on rearm"}\\n\`\`\`\\n');
     `
   );
@@ -287,6 +292,7 @@ test('anti-giveup re-arm loop wakes up worker and fails closed on exhaustion', a
     runnerName: 'mock',
     role: 'writer',
     itemRef: 'ITEM-1',
+    brief: 'KEEP-THIS-BRIEF-42',
     maxRearms: 2,
     ensureSkill: 'prompt',
     homeDir: fakeHome,
