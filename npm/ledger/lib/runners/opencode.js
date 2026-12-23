@@ -32,7 +32,11 @@ function extractTextFromJsonEvent(obj) {
 let _cachedHelp = null;
 function opencodeHelpFlags(bin) {
   if (_cachedHelp !== null) return _cachedHelp;
-  const res = spawnSync(bin, ['run', '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const res = spawnSync(bin, ['run', '--help'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
   const text = `${res.stdout || ''}\n${res.stderr || ''}`;
   _cachedHelp = {
     hasAuto: /--auto\b/.test(text),

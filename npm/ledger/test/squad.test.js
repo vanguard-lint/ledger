@@ -30,7 +30,7 @@ function mkTmpDir(prefix) {
 function initGitRepo(dir) {
   fs.mkdirSync(dir, { recursive: true });
   const run = (args) => {
-    const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+    const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true });
     if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
     return res.stdout.trim();
   };
@@ -403,9 +403,9 @@ test('owned_paths scope violation, requires_review handoff, and reviewer self-re
     const path = require('node:path');
     const { spawnSync } = require('node:child_process');
     fs.writeFileSync(path.join(process.cwd(), 'src', 'app.txt'), 'v2\\n');
-    spawnSync('git', ['add', 'src/app.txt'], { cwd: process.cwd() });
-    spawnSync('git', ['commit', '-m', 'update src'], { cwd: process.cwd() });
-    const sha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).stdout.trim();
+    spawnSync('git', ['add', 'src/app.txt'], { windowsHide: true, cwd: process.cwd() });
+    spawnSync('git', ['commit', '-m', 'update src'], { windowsHide: true, cwd: process.cwd() });
+    const sha = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { windowsHide: true, cwd: process.cwd(), encoding: 'utf8' }).stdout.trim();
     fs.writeFileSync(process.env.LEDGER_REPORT_PATH, '# Done\\n\`\`\`json\\n' + JSON.stringify({ status: 'DONE', commit_sha: sha, summary: 'updated src' }) + '\\n\`\`\`\\n');
     `
   );

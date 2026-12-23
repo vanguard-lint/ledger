@@ -116,7 +116,7 @@ async function killProcessTree(pid, pgid, graceMs = 5000) {
   if (!isPidAlive(pid)) return false;
 
   if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     return true;
   }
 
@@ -144,6 +144,7 @@ function runGit(worktree, args) {
   const res = spawnSync('git', ['-C', worktree, ...args], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   });
   return {
     ok: res.status === 0,
@@ -243,7 +244,7 @@ function parseEnvFile(envFilePath) {
 function checkBinaryAvailable(binary) {
   if (path.isAbsolute(binary)) return fs.existsSync(binary);
   const cmd = process.platform === 'win32' ? 'where' : 'which';
-  const res = spawnSync(cmd, [binary], { stdio: 'ignore' });
+  const res = spawnSync(cmd, [binary], { stdio: 'ignore', windowsHide: true });
   return res.status === 0;
 }
 

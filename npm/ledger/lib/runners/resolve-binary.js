@@ -10,7 +10,11 @@ const { spawnSync } = require('node:child_process');
  */
 function resolveBinary(name) {
   if (process.platform !== 'win32') return name;
-  const res = spawnSync('where.exe', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const res = spawnSync('where.exe', [name], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
   if (res.status !== 0 || !res.stdout) return name;
   const candidates = res.stdout
     .split(/\r?\n/)

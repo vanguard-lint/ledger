@@ -731,7 +731,7 @@ test('15. CLI end-to-end workflow (init, create, grant, add-column, add-items, u
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-cli-'));
   const dbPath = path.join(tmpDir, 'ledger.db');
   const run = (args) =>
-    JSON.parse(execFileSync(process.execPath, [BIN, ...args], { encoding: 'utf8' }));
+    JSON.parse(execFileSync(process.execPath, [BIN, ...args], { windowsHide: true, encoding: 'utf8' }));
 
   try {
     const initRes = run(['init', '--db', dbPath]);
@@ -1067,7 +1067,7 @@ test('21. atomic self-claim race between 2 workers + CLI seat commands', () => {
   const run = (args, env = {}) =>
     JSON.parse(
       execFileSync(process.execPath, [BIN, ...args], {
-        encoding: 'utf8',
+        windowsHide: true, encoding: 'utf8',
         env: { ...process.env, ...env },
       })
     );
@@ -1318,7 +1318,7 @@ test('24. CLI ledger watch --once wakes up and exits 0 as soon as a new message 
   const run = (args, env = {}) =>
     JSON.parse(
       execFileSync(process.execPath, [BIN, ...args], {
-        encoding: 'utf8',
+        windowsHide: true, encoding: 'utf8',
         env: { ...process.env, ...env },
       })
     );
@@ -1332,7 +1332,7 @@ test('24. CLI ledger watch --once wakes up and exits 0 as soon as a new message 
       const child = spawn(
         process.execPath,
         [BIN, 'watch', '--db', dbPath, '--ledger', created.ledger_id, '--since-seq', '0', '--once', '--interval', '100', '--timeout', '10'],
-        { env: { ...process.env, LEDGER_SECRET: p2.seat_secret } }
+        { windowsHide: true, env: { ...process.env, LEDGER_SECRET: p2.seat_secret } }
       );
       let stdout = '';
       let stderr = '';
@@ -1924,7 +1924,7 @@ test('32. CLI end-to-end council workflow (create, join roles, close-vote, close
   const run = (args, env = {}) =>
     JSON.parse(
       execFileSync(process.execPath, [BIN, ...args], {
-        encoding: 'utf8',
+        windowsHide: true, encoding: 'utf8',
         env: { ...process.env, ...env },
       })
     );
@@ -2070,18 +2070,18 @@ test('34. CLI --version / -v and 6-group help output', () => {
   const pkg = require('../package.json');
   const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
 
-  const v1 = execFileSync(process.execPath, [binPath, '--version'], { encoding: 'utf8' });
+  const v1 = execFileSync(process.execPath, [binPath, '--version'], { windowsHide: true, encoding: 'utf8' });
   assert.equal(v1.trim(), pkg.version);
 
-  const v2 = execFileSync(process.execPath, [binPath, '-v'], { encoding: 'utf8' });
+  const v2 = execFileSync(process.execPath, [binPath, '-v'], { windowsHide: true, encoding: 'utf8' });
   assert.equal(v2.trim(), pkg.version);
 
-  const help = execFileSync(process.execPath, [binPath, '--help'], { encoding: 'utf8' });
+  const help = execFileSync(process.execPath, [binPath, '--help'], { windowsHide: true, encoding: 'utf8' });
   for (const grp of ['room', 'seat', 'item', 'col', 'msg', 'watch']) {
     assert.ok(help.includes(`  ${grp}`), `help should list group "${grp}"`);
   }
 
-  const roomHelp = execFileSync(process.execPath, [binPath, 'room', '--help'], { encoding: 'utf8' });
+  const roomHelp = execFileSync(process.execPath, [binPath, 'room', '--help'], { windowsHide: true, encoding: 'utf8' });
   assert.ok(roomHelp.includes('room create'));
   assert.ok(roomHelp.includes('room vote'));
 });
@@ -2091,7 +2091,7 @@ test('35. CLI 6-group end-to-end flow with --file UTF-8 payload and usage hint o
   const dbPath = path.join(tmpDir, 'ledger.db');
   const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
   const run = (args) =>
-    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { encoding: 'utf8' }));
+    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { windowsHide: true, encoding: 'utf8' }));
 
   try {
     assert.equal(run(['room', 'init']).ok, true);
@@ -2118,7 +2118,7 @@ test('35. CLI 6-group end-to-end flow with --file UTF-8 payload and usage hint o
         execFileSync(
           process.execPath,
           [binPath, 'item', 'add', '--db', dbPath, '--ledger', lid, '--secret', planner.seat_secret, '--key', 'bad1'],
-          { encoding: 'utf8', stdio: 'pipe' }
+          { windowsHide: true, encoding: 'utf8', stdio: 'pipe' }
         ),
       (err) => err.stderr && err.stderr.includes('ledger item add')
     );
@@ -2198,7 +2198,7 @@ test('36. CLI watch --until-items-done wakes on items_done and on ledger_closed'
   const dbPath = path.join(tmpDir, 'ledger.db');
   const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
   const run = (args) =>
-    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { encoding: 'utf8' }));
+    JSON.parse(execFileSync(process.execPath, [binPath, ...args, '--db', dbPath], { windowsHide: true, encoding: 'utf8' }));
 
   try {
     const created = run(['room', 'create', '--workflow', 'wf_w', '--run', 'r1', '--room-mode', 'team']);
@@ -2279,23 +2279,23 @@ test('37. CLI ledger skill prints bundled SKILL.md & principles offline and inst
   const binPath = path.join(__dirname, '..', 'bin', 'ledger.js');
   try {
     // --help advertises `ledger skill` for AI agents
-    const help = execFileSync(process.execPath, [binPath, '--help'], { encoding: 'utf8', cwd: tmpDir });
+    const help = execFileSync(process.execPath, [binPath, '--help'], { windowsHide: true, encoding: 'utf8', cwd: tmpDir });
     assert.ok(help.includes('For AI agents:'));
     assert.ok(help.includes('ledger skill'));
 
     // `ledger skill` prints SKILL.md without creating .ledger/ledger.db
-    const skillOut = execFileSync(process.execPath, [binPath, 'skill'], { encoding: 'utf8', cwd: tmpDir });
+    const skillOut = execFileSync(process.execPath, [binPath, 'skill'], { windowsHide: true, encoding: 'utf8', cwd: tmpDir });
     assert.ok(skillOut.includes('name: ledger'));
     assert.equal(fs.existsSync(path.join(tmpDir, '.ledger')), false);
 
     // `ledger skill --principles` prints adversarial-evolution.md
-    const prinOut = execFileSync(process.execPath, [binPath, 'skill', '--principles'], { encoding: 'utf8', cwd: tmpDir });
+    const prinOut = execFileSync(process.execPath, [binPath, 'skill', '--principles'], { windowsHide: true, encoding: 'utf8', cwd: tmpDir });
     assert.ok(prinOut.includes('Principles of Adversarial Self-Evolution'));
 
     // Create .claude dir so --agents auto mirrors into both .agents and .claude
     fs.mkdirSync(path.join(tmpDir, '.claude'), { recursive: true });
     const installed = JSON.parse(
-      execFileSync(process.execPath, [binPath, 'skill', 'install'], { encoding: 'utf8', cwd: tmpDir })
+      execFileSync(process.execPath, [binPath, 'skill', 'install'], { windowsHide: true, encoding: 'utf8', cwd: tmpDir })
     );
     assert.equal(installed.ok, true);
     assert.equal(installed.installed_dirs.length, 2);

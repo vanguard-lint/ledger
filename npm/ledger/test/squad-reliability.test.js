@@ -52,7 +52,7 @@ test('concurrent supervisors can open and append to the shared event log without
   const exits = await Promise.all(
     Array.from({ length: 4 }, () => new Promise((resolve) => {
       let err = '';
-      const c = spawn(process.execPath, ['--no-warnings', '-e', code]);
+      const c = spawn(process.execPath, ['--no-warnings', '-e', code], { windowsHide: true });
       c.stderr.on('data', (d) => (err += d));
       c.on('close', (status) => resolve(status === 0 ? 'ok' : err.slice(-300)));
     }))
