@@ -2,32 +2,32 @@
   "version": 1,
   "docs": {
     "adversarial-evolution": {
-      "anchor": "d20b33b02fec27d5dc75fcd598760ae843d49bc5",
-      "observed_at": "2026-12-20T16:39:46Z",
-      "scope_tree_hash": "sha256v2:85e779f9fdd834c1027ccbe1a1bb2f9816e07047c86710f6e8fb447e666c756c",
+      "anchor": "9186f35d7ddfc5d3475d213341a13735a793b61a",
+      "observed_at": "2026-12-23T05:37:41Z",
+      "scope_tree_hash": "sha256v2:bd78670072151271c824d5d3897b01068ed8674f49a3919eb7bc5cd3cc9eeb94",
       "scope_file_count": 1,
       "content_hash": "sha256:da28a61913e1dd5c5cd0eeda6cb94872fc85f65e7757b0731c23775c01b42641"
     },
     "engine": {
-      "anchor": "1d8aaa546f20c3d15723ebc9bb0385c18b58142b",
-      "observed_at": "2026-12-23T03:31:35Z",
-      "scope_tree_hash": "sha256v2:13f36e5748cddc0d9fe5fbd63c5b35b6911f5e6ad76ff9cbeb2bee9884aa0697",
+      "anchor": "9186f35d7ddfc5d3475d213341a13735a793b61a",
+      "observed_at": "2026-12-23T05:37:41Z",
+      "scope_tree_hash": "sha256v2:4956c8350f0777d614c1215ae28b7c53e8de794dfad31f27d8e7825d91bdf4aa",
       "scope_file_count": 26,
       "content_hash": "sha256:77ee3632272b81086b0ab2236d6da9264fd8ec17c7cfd586c79ff7d370d1c042"
     },
     "ledger": {
-      "anchor": "1d8aaa546f20c3d15723ebc9bb0385c18b58142b",
-      "observed_at": "2026-12-23T03:31:35Z",
-      "scope_tree_hash": "sha256v2:472f17adf62f25119754b1807b14a9e5f1d568539dbb6a86ac6c0a187c09ff7b",
-      "scope_file_count": 29,
+      "anchor": "9186f35d7ddfc5d3475d213341a13735a793b61a",
+      "observed_at": "2026-12-23T05:37:41Z",
+      "scope_tree_hash": "sha256v2:3ea8694cc5427a7da31b1eababd991a3025038de31dc7db38e3ecf19f97fee0d",
+      "scope_file_count": 30,
       "content_hash": "sha256:93ff937021c21d3a1f813ed755660964cd3ac82b6a1519eb800ca5cf2a5268a1"
     },
     "squad": {
-      "anchor": "1d8aaa546f20c3d15723ebc9bb0385c18b58142b",
-      "observed_at": "2026-12-23T03:31:35Z",
-      "scope_tree_hash": "sha256v2:05904cf9b9b40b0043e050a8055769890ecb789c3348c43f552291820a1d0067",
+      "anchor": "9186f35d7ddfc5d3475d213341a13735a793b61a",
+      "observed_at": "2026-12-23T05:37:41Z",
+      "scope_tree_hash": "sha256v2:11a03d8a2d389fd033f3daf9da0d3825a8ed6e7887ab519fb5eed44ee23d9465",
       "scope_file_count": 19,
-      "content_hash": "sha256:ff0bb9d08cdf27fb42696b4289c4cc0cd12fd335f84cbb431bbe8285cec13b31"
+      "content_hash": "sha256:54a226d4e2cb8822814ef799d5e5226467396ec226ea06c0a426d625efaab319"
     }
   }
 }
