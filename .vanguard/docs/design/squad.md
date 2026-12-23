@@ -144,6 +144,9 @@ Embeds a zero-dependency plain-JS port of `log-search` (`npm/ledger/lib/log-sear
 
 - **Security invariants:** never write secrets into `events.sqlite`, `state/`, `prompts/`, `reports/`, or stdout; auto-redact `permit_key_`, `sk-`, `ghp_`, `wlt_`, `lsec_`; validate `report_path` stays under `.ledger/squad/reports/`; never kill PID `0`/`1`/caller PGID.
 - **Pluggable runner (`lib/runners/opencode.js`):** `{ name, binary, buildArgs({ model, promptText }), parseLine?(line), classifyFailure(tail, code, signal) }`. `parseLine` returns one `{ kind, text }`, an array of them, `[]` (recognized, nothing to record), or `null` (treat as plain text). Only `kind: 'text'` is eligible for report harvesting.
+- **opencode server:** `opencode` 2.x routes `run` through a shared service that keeps MCP servers alive for every directory it has seen (about 230 MB per worktree in one field run). Workers use `--standalone` so everything exits with them.
+  - For many parallel workers, start one `opencode serve` and set `LEDGER_OPENCODE_SERVER=<url>` (plus `OPENCODE_PASSWORD`); each worker then costs far less memory than its own server.
+  - `LEDGER_OPENCODE_SERVER=service` restores the shared service.
 - **Claude runner (`lib/runners/claude.js`):** runs `claude -p --output-format stream-json --verbose`.
   - Prompt arrives on stdin (`promptViaStdin: true`), so it never hits the Windows argv limit or appears in process listings.
   - Default permission mode is `acceptEdits` with `ledger` and basic `git` commands allowed. `bypassPermissions` is never a default; an operator must set `LEDGER_CLAUDE_PERMISSION_MODE` explicitly. `LEDGER_CLAUDE_ALLOWED_TOOLS` (comma-separated) appends allow rules such as `Bash(npm test *)`.

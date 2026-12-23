@@ -37,8 +37,23 @@ function opencodeHelpFlags(bin) {
   _cachedHelp = {
     hasAuto: /--auto\b/.test(text),
     hasFile: /--file\b/.test(text),
+    hasServer: /--server\b/.test(text),
+    hasStandalone: /--standalone\b/.test(text),
   };
   return _cachedHelp;
+}
+
+/**
+ * opencode 2.x sends `run` to a shared background service that keeps a set of
+ * MCP servers alive for every directory it has seen, so each worktree leaks
+ * processes. Workers therefore get a private server that exits with them, or
+ * the one the operator points to.
+ */
+function serverArgs(caps, env = process.env) {
+  const choice = (env.LEDGER_OPENCODE_SERVER || '').trim();
+  if (choice === 'service') return [];
+  if (choice && caps.hasServer) return ['--server', choice];
+  return caps.hasStandalone ? ['--standalone'] : [];
 }
 
 /**
@@ -63,6 +78,7 @@ function errorLines(tail) {
 }
 
 module.exports = {
+  serverArgs,
   name: 'opencode',
   binary: 'opencode',
   resolveBinary: resolveOpencodeBinary,
@@ -71,6 +87,7 @@ module.exports = {
     const caps = opencodeHelpFlags(bin);
     const args = ['run'];
     if (caps.hasAuto) args.push('--auto');
+    args.push(...serverArgs(caps));
     if (outputFormat === 'text') {
       args.push('--print-logs');
     } else {

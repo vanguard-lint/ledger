@@ -96,6 +96,15 @@ test('a supervisor error ends the run with a recorded reason instead of vanishin
   ctx.store.close();
 });
 
+test('opencode workers avoid the shared service that keeps MCP servers alive per worktree', () => {
+  const { serverArgs } = getRunner('opencode');
+  const v2 = { hasServer: true, hasStandalone: true };
+  assert.deepEqual(serverArgs(v2, {}), ['--standalone']);
+  assert.deepEqual(serverArgs(v2, { LEDGER_OPENCODE_SERVER: 'http://127.0.0.1:49555' }), ['--server', 'http://127.0.0.1:49555']);
+  assert.deepEqual(serverArgs(v2, { LEDGER_OPENCODE_SERVER: 'service' }), []);
+  assert.deepEqual(serverArgs({}, {}), []); // opencode 1.x has neither flag
+});
+
 test('opencode failure classes ignore digits and words inside event payloads', () => {
   const { classifyFailure } = getRunner('opencode');
   const noise = JSON.stringify({ type: 'tool_use', timestamp: 1797995401429, part: { id: 'prt-401-429', text: 'HTTP 401, rate limit' } });
