@@ -123,3 +123,25 @@ test('updating a custom column at the wrong level names the right one', () => {
   );
   ctx.store.close();
 });
+
+test('an item left by a dead worker can be retried on the same seat or reassigned as the error says', async () => {
+  const ctx = setup();
+  const empty = "console.log(JSON.stringify({ type: 'step_finish', part: { type: 'step-finish', tokens: { output: 0 } } }));";
+  assert.equal((await runMock(ctx, empty)).state, 'GIVEUP_NO_REPORT');
+  const opts = { dbPath: ctx.dbPath, ledgerId: ctx.ledgerId, seat: 'w2', worktree: ctx.ws, model: 'mock/v1', runnerName: 'mock', role: 'worker', itemRef: 'ITEM-1', brief: 'B', maxRearms: 0, ensureSkill: 'off', allowNonGit: true, homeDir: ctx.home, binPath: BIN_PATH };
+  await assert.rejects(async () => squadSpawn(opts), /retry with --seat w1, or have the leader set\.assignee_node_id/);
+
+  assert.equal((await runMock(ctx, empty)).state, 'GIVEUP_NO_REPORT'); // same seat is accepted again
+
+  const { item } = ctx.store.ledgerGetItem({ ledger_id: ctx.ledgerId, item: ctx.item.item_id });
+  ctx.store.ledgerUpdateItem({ ledger_id: ctx.ledgerId, seat_secret: ctx.lead.seat_secret, idempotency_key: 're', item_id: item.item_id, expected_version: item.version, set: { assignee_node_id: 'w2' } });
+  await squadSpawn(opts);
+  const deadline = Date.now() + 25000;
+  let row;
+  do {
+    await new Promise((r) => setTimeout(r, 150));
+    row = squadStatus({ dbPath: ctx.dbPath, ledgerId: ctx.ledgerId, seat: 'w2', format: 'json' }).seats[0];
+  } while (['RUNNING', 'IDLE_WARN', 'REARMING'].includes(row.state) && Date.now() < deadline);
+  assert.equal(row.state, 'GIVEUP_NO_REPORT');
+  ctx.store.close();
+});

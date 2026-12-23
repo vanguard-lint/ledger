@@ -503,7 +503,7 @@ async function squadSpawn(opts) {
         if (boundItem.assignee_node_id && boundItem.assignee_node_id !== seat) {
           throw new LedgerError(
             ERROR_CODES.CONFLICT,
-            `item ${boundItem.code} is assigned to "${boundItem.assignee_node_id}", not "${seat}"`
+            `item ${boundItem.code} is assigned to "${boundItem.assignee_node_id}", not "${seat}"; retry with --seat ${boundItem.assignee_node_id}, or have the leader set.assignee_node_id with "ledger item update"`
           );
         }
         // Check max_wip_per_node
