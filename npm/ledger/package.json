@@ -1,7 +1,7 @@
 {
   "name": "@vanguard-lint/ledger",
-  "version": "0.6.6",
-  "description": "Event-sourced SQLite work ledger for multi-agent workflows",
+  "version": "0.6.7",
+  "description": "Event-sourced SQLite work ledger for multi-agent workflows, with a detached runner for opencode and claude workers",
   "main": "lib/index.js",
   "bin": {
     "ledger": "bin/ledger.js"

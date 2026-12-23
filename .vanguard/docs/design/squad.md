@@ -143,7 +143,7 @@ Embeds a zero-dependency plain-JS port of `log-search` (`npm/ledger/lib/log-sear
 
 ```text
 .ledger/
-  ledger.db                           # unchanged 10-table work ledger
+  ledger.db                           # unchanged 11-table work ledger
   squad/
     events.sqlite                     # append-only raw memory journal + FTS5 (log-search)
     state/<seat>.json                 # atomic temp+rename runtime state (no secrets)

@@ -39,7 +39,7 @@ const index = {
       name: 'ledger',
       type: 'skill-md',
       description:
-        'Event-sourced SQLite work ledger for coordinating multi-agent workflows (orchestrator, team, council).',
+        'Event-sourced SQLite work ledger for coordinating multi-agent workflows (orchestrator, team, council), with a detached opencode/claude worker runner.',
       url: `${RAW_BASE}/skills/ledger/SKILL.md`,
       digest: sha256(skillText),
       references: [

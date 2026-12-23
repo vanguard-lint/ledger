@@ -25,7 +25,7 @@ jobs:
           find "$(npm root -g)/@vanguard-lint" -path '*/bin/vanguard' -exec chmod +x {} +
 
       - name: Run Ledger tests
-        run: node --test npm/ledger/test/ledger.test.js
+        run: npm --prefix npm/ledger test
 
       - name: Check vanguard store
         run: vanguard check --format json --run-bindings

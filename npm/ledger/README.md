@@ -8,6 +8,8 @@ Event-sourced SQLite work ledger for multi-agent workflows. Zero external depend
 npm install -g @vanguard-lint/ledger
 ```
 
+Includes `ledger squad`, a detached runner for `opencode` and `claude` workers that resumes the same model session after a time limit.
+
 ## Usage
 
 ```sh
