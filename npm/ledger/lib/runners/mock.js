@@ -12,13 +12,14 @@ module.exports = {
   get promptViaStdin() {
     return Boolean(protocol().promptViaStdin);
   },
-  buildArgs({ model, promptFile }) {
+  buildArgs({ model, promptFile, sessionId }) {
     const script = process.env.LEDGER_MOCK_RUNNER_SCRIPT;
     if (!script) {
       throw new Error('LEDGER_MOCK_RUNNER_SCRIPT env var is required for the mock runner');
     }
-    return [script, model || 'mock/default', promptFile || ''];
+    return [script, model || 'mock/default', promptFile || '', sessionId || ''];
   },
+  parseSessionId: (line) => protocol().parseSessionId(line),
   parseLine: (line) => protocol().parseLine(line),
   classifyFailure: (...args) => protocol().classifyFailure(...args),
 };

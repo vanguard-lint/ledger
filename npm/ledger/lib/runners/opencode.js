@@ -43,6 +43,7 @@ function opencodeHelpFlags(bin) {
     hasFile: /--file\b/.test(text),
     hasServer: /--server\b/.test(text),
     hasStandalone: /--standalone\b/.test(text),
+    hasSession: /--session\b/.test(text),
   };
   return _cachedHelp;
 }
@@ -86,7 +87,7 @@ module.exports = {
   name: 'opencode',
   binary: 'opencode',
   resolveBinary: resolveOpencodeBinary,
-  buildArgs({ model, promptFile, promptText, outputFormat }) {
+  buildArgs({ model, promptFile, promptText, outputFormat, sessionId }) {
     const bin = resolveOpencodeBinary();
     const caps = opencodeHelpFlags(bin);
     const args = ['run'];
@@ -98,6 +99,7 @@ module.exports = {
       args.push('--format', 'json');
     }
     args.push('-m', model);
+    if (sessionId && caps.hasSession) args.push('--session', sessionId);
     // On Windows, pass --file to avoid Win32 32KB argv/quoting limits;
     // on POSIX, pass promptText inline so opencode never rejects out-of-worktree --file paths.
     if (process.platform === 'win32' && promptFile && caps.hasFile) {
@@ -106,6 +108,11 @@ module.exports = {
       args.push(promptText);
     }
     return args;
+  },
+  /** Session ID carried by every NDJSON event, or null. */
+  parseSessionId(line) {
+    const m = /^\s*\{.*?"sessionID"\s*:\s*"(ses_[\w-]+)"/.exec(String(line || ''));
+    return m ? m[1] : null;
   },
   parseLine(line) {
     const trimmed = String(line || '').trim();
@@ -123,6 +130,7 @@ module.exports = {
     if (/(?<![\w-])429(?![\w-])|rate.?limit|quota/i.test(logTail)) return 'RATE_LIMITED';
     if (/(?<![\w-])40[13](?![\w-])|unauthorized|invalid.?api.?key/i.test(logTail)) return 'AUTH_ERROR';
     if (/ModelUnavailable|not supported|model.*not found/i.test(logTail)) return 'MODEL_UNAVAILABLE';
+    if (/session.{0,20}not.?found/i.test(logTail)) return 'SESSION_LOST';
     if (/context.*length|maximum context|token limit/i.test(logTail)) return 'CONTEXT_LIMIT';
     if (signal === 'SIGTERM' || signal === 'SIGKILL') return 'KILLED';
     return 'CRASH';

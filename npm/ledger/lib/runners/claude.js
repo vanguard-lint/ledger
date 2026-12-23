@@ -60,7 +60,7 @@ module.exports = {
   resolveBinary: () => resolveBinary('claude'),
   // The prompt goes through stdin: no argv size limit, no prompt text in process listings.
   promptViaStdin: true,
-  buildArgs({ model, outputFormat }) {
+  buildArgs({ model, outputFormat, sessionId }) {
     const mode = process.env.LEDGER_CLAUDE_PERMISSION_MODE || 'acceptEdits';
     if (!PERMISSION_MODES.includes(mode)) {
       throw new Error(
@@ -75,8 +75,20 @@ module.exports = {
     if (outputFormat === 'text') args.push('--output-format', 'text');
     else args.push('--output-format', 'stream-json', '--verbose');
     args.push('--model', model, '--permission-mode', mode);
+    if (sessionId) args.push('--resume', sessionId);
     args.push('--allowedTools', [...DEFAULT_ALLOWED_TOOLS, ...extra].join(','));
     return args;
+  },
+  /** Session ID carried by every stream-json event, or null. */
+  parseSessionId(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+    try {
+      const { session_id: id } = JSON.parse(trimmed);
+      return typeof id === 'string' && id ? id : null;
+    } catch {
+      return null;
+    }
   },
   parseLine(line) {
     const trimmed = String(line || '').trim();
@@ -93,6 +105,7 @@ module.exports = {
     if (/not logged in|authentication_(failed|error)|invalid api key|"api_error_status":40[13]\b|oauth token (has )?expired/i.test(logTail)) return 'AUTH_ERROR';
     if (/rate_limit|overloaded(_error)?|usage limit|hit your .{0,20}limit|"api_error_status":(429|529)\b/i.test(logTail)) return 'RATE_LIMITED';
     if (/model_not_found|issue with the selected model|"api_error_status":404\b/i.test(logTail)) return 'MODEL_UNAVAILABLE';
+    if (/no conversation found with session/i.test(logTail)) return 'SESSION_LOST';
     if (/prompt is too long|context.{0,10}(length|limit|window).{0,20}exceed|maximum context/i.test(logTail)) return 'CONTEXT_LIMIT';
     if (signal === 'SIGTERM' || signal === 'SIGKILL') return 'KILLED';
     return 'CRASH';

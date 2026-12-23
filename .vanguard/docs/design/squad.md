@@ -9,6 +9,7 @@ watches:
     - "npm/ledger/lib/log-search/**"
     - "npm/ledger/lib/cli.js"
     - "npm/ledger/test/squad.test.js"
+    - "npm/ledger/test/squad-continuity.test.js"
   review_after: 180d
 bindings:
   - ledger-tests
@@ -42,7 +43,7 @@ ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m>
                     [--item <code>] [--brief "<txt>" | --prompt-file <p> | --prompt -]
                     [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2]
                     [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off]
-                    [--ttl 1800] [--idle-max 900] [--max-runtime 3600]
+                    [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--wind-down 180]
                     [--allow-non-git] [--isolated-target] [--release-seat] [--db <path>]
 ledger squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]
 ledger squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]
@@ -52,7 +53,7 @@ ledger squad log    search   --query "<FTS5>" [--type <T>] [--from <p>] [--throu
 ledger squad log    query    --sql "SELECT ... FROM events ..." [--from <p>] [--through <p>]
 ledger squad log    append   --type <T> --data '<json>' [--ledger <id>] [--seat <node>] [--item <code>]
 ledger squad stop   --ledger <id> --seat <node> [--grace 5] [--release-seat]
-ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] [--clean-reset]
+ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] [--clean-reset] [--new-session]
 ```
 
 ---
@@ -86,9 +87,17 @@ ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] 
 ### 4.2 Verdict Parsing & Bounded Re-Arm Loop
 
 - **Parser:** extracts last fenced ```` ```json ```` block; falls back to markdown-stripped `STATUS: <TOKEN>` (tolerates `**DONE**`, bullets).
-- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt that repeats the original brief (each re-arm is a fresh model session) up to `--max-rearms` (default `2`).
+- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt that repeats the original brief up to `--max-rearms` (default `2`).
 - **Required columns:** the prompt's verdict template lists `required_for_done` columns under `ext`. Squad also accepts them at the verdict's top level, and writes them with the status change so the item can close.
 - **Visible reasons:** `squad status` exposes `reason` (why a worker was re-armed or gave up, why a ledger item was not updated, or the supervisor error). A supervisor error ends the run as `STOPPED` / `DEAD_DIRTY` with `failure_class: SUPERVISOR_ERROR`; a busy event log never stops a worker.
+- **Session continuity:** the runner reports its session ID (`parseSessionId`), and re-arms and `squad resume` continue that session (`opencode run --session`, `claude --resume`) so reasoning survives.
+  - Every prompt still carries the brief and a handoff, because opencode silently opens an empty session for an unknown ID.
+  - A lost session or a full context (`SESSION_LOST`, `CONTEXT_LIMIT`) falls back once to a fresh session without using a re-arm.
+  - `squad resume --clean-reset` and `--new-session` start fresh.
+- **Time limits are per turn:** `--max-runtime` restarts on every re-arm, so a seat can run for up to `(max-rearms + 1) × max-runtime`.
+- **Wind-down:** `--wind-down` seconds before the limit, the turn is stopped and the same session gets a short final turn to commit `wip:` work and reply with a handoff (`HandoffRecorded`). It does not use a re-arm. Default 180, or 0 when `--max-runtime` is under 900; capped at half the turn; skipped when no session ID is known.
+- **Handoff:** the next prompt lists commits since the run started, the handoff note (or the last assistant messages), and up to 5 of the seat's `MemoryNote` events for the item.
+- **Operating limits in the prompt:** workers are told their time and silence limits, and to run long builds in the background with a polled log, because a running command prints nothing and looks like a hang.
 - **Fail-closed:** Exhausting `max_rearms` terminates as `GIVEUP_NO_REPORT` (or `SCOPE_VIOLATION` / `EXITED_DIRTY`) — never silently `DONE`.
 - **Unified states (`squad status`):** `RUNNING`, `IDLE_WARN`, `REARMING`, `DONE`, `DONE_WITH_CONCERNS`, `BLOCKED`, `NEEDS_CONTEXT`, `GIVEUP_NO_REPORT`, `SCOPE_VIOLATION`, `STALLED`, `EXITED_DIRTY`, `DEAD_DIRTY`, `FAILED_AUTH`, `FAILED_QUOTA`, `CONTEXT_LIMIT`, `STOPPED`.
 
@@ -143,7 +152,8 @@ Embeds a zero-dependency plain-JS port of `log-search` (`npm/ledger/lib/log-sear
 ```
 
 - **Security invariants:** never write secrets into `events.sqlite`, `state/`, `prompts/`, `reports/`, or stdout; auto-redact `permit_key_`, `sk-`, `ghp_`, `wlt_`, `lsec_`; validate `report_path` stays under `.ledger/squad/reports/`; never kill PID `0`/`1`/caller PGID.
-- **Pluggable runner (`lib/runners/opencode.js`):** `{ name, binary, buildArgs({ model, promptText }), parseLine?(line), classifyFailure(tail, code, signal) }`. `parseLine` returns one `{ kind, text }`, an array of them, `[]` (recognized, nothing to record), or `null` (treat as plain text). Only `kind: 'text'` is eligible for report harvesting.
+- **Pluggable runner (`lib/runners/opencode.js`):** `{ name, binary, buildArgs({ model, promptText, sessionId }), parseSessionId?(line), parseLine?(line), classifyFailure(tail, code, signal) }`. `parseLine` returns one `{ kind, text }`, an array of them, `[]` (recognized, nothing to record), or `null` (treat as plain text). Only `kind: 'text'` is eligible for report harvesting.
+- **Windows consoles:** the supervisor has no console, so every helper process must set `windowsHide: true`; otherwise each `git` call opens a visible terminal. A test enforces this for `lib/`.
 - **opencode server:** `opencode` 2.x routes `run` through a shared service that keeps MCP servers alive for every directory it has seen (about 230 MB per worktree in one field run). Workers use `--standalone` so everything exits with them.
   - For many parallel workers, start one `opencode serve` and set `LEDGER_OPENCODE_SERVER=<url>` (plus `OPENCODE_PASSWORD`); each worker then costs far less memory than its own server.
   - `LEDGER_OPENCODE_SERVER=service` restores the shared service.

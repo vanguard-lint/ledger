@@ -50,6 +50,7 @@ When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evide
    - **opencode memory:** workers start a private server by default. For 3+ parallel workers, run one `opencode serve` and export `LEDGER_OPENCODE_SERVER=<url>` and `OPENCODE_PASSWORD` before spawning.
    - **Claude Code workers:** add `--runner claude --model sonnet` (check `claude auth status` first). Workers run in `acceptEdits` mode with only `ledger` and basic `git` commands pre-approved; widen with `LEDGER_CLAUDE_ALLOWED_TOOLS='Bash(npm test *)'`. Never set `LEDGER_CLAUDE_PERMISSION_MODE=bypassPermissions` without the human's explicit approval.
    - **Room-scoped leader / observer:** `--role leader|observer` may omit `--item`; execution roles MUST bind to `--item <code>` (automatically enforcing `blocked_by`, `owned_paths`, `max_wip_per_node`, `requires_review`, and self-review prohibition).
+   - **Time limits & continuity:** `--max-runtime` applies per turn. Shortly before it (`--wind-down`, default 180s) the worker commits WIP and writes a handoff; re-arms and `squad resume` then continue the same model session. Use `--new-session` if that session is stuck. Builds longer than `--idle-max` must run in the background.
    - **Monitor, inspect & search memory:** use `ledger squad status`, `ledger squad logs`, `ledger squad report`, `ledger squad resume [--clean-reset]`, and `ledger squad log describe|search|query|append` (raw-log memory in `.ledger/squad/events.sqlite`, zero repo pollution). Never hold a single shell call sleeping `>120s` (poll in short intervals or scheduled ticks) and never read `.ledger/` files directly from inside a worker worktree.
 9. **Verify replay**: run `ledger room replay --ledger <id>` after workflow completion to confirm `ledger_event` reproduces `ledger_item` identically.
 
@@ -115,5 +116,5 @@ ledger squad log    search   --query "<FTS5>" [--type <T>] [--limit <n>]
 ledger squad log    query    --sql "SELECT ... FROM events ..."
 ledger squad log    append   --type <T> --data '<json>' [--ledger <id>] [--seat <node>]
 ledger squad stop   --ledger <id> --seat <node> [--release-seat]
-ledger squad resume --ledger <id> --seat <node> [--clean-reset] [--brief "<txt>"]
+ledger squad resume --ledger <id> --seat <node> [--clean-reset] [--new-session] [--brief "<txt>"]
 ```

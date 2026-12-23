@@ -137,7 +137,7 @@ const GROUP_HELP = Object.freeze({
     'ledger squad — detached worker runner (opencode-first), ledger governance, and log-search agent memory',
     '',
     'Subcommands:',
-    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode|claude] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--allow-non-git] [--isolated-target] [--release-seat]',
+    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode|claude] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--wind-down 180] [--allow-non-git] [--isolated-target] [--release-seat]',
     '  squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]',
     '  squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]',
     '  squad report --ledger <id> --seat <node> [--run <run_id>] [--json]',
@@ -146,7 +146,7 @@ const GROUP_HELP = Object.freeze({
     '  squad log    query    --sql "SELECT ... FROM events ..." [--from <p>] [--through <p>]',
     '  squad log    append   --type <T> --data \'<json>\' [--ledger <id>] [--seat <node>] [--item <code>]',
     '  squad stop   --ledger <id> --seat <node> [--grace 5] [--release-seat]',
-    '  squad resume --ledger <id> --seat <node> [--model <m>] [--brief <txt>] [--clean-reset]',
+    '  squad resume --ledger <id> --seat <node> [--model <m>] [--brief <txt>] [--clean-reset] [--new-session]',
     '',
   ],
 });
@@ -493,6 +493,7 @@ async function runCli(argv = process.argv) {
           ensureSkill: flags['ensure-skill'] || 'auto',
           idleMaxSec: flags['idle-max'] !== undefined ? Number(flags['idle-max']) : 900,
           maxRuntimeSec: flags['max-runtime'] !== undefined ? Number(flags['max-runtime']) : 3600,
+          windDownSec: flags['wind-down'] !== undefined ? Number(flags['wind-down']) : null,
           allowNonGit: Boolean(flags['allow-non-git']),
           isolatedTarget: Boolean(flags['isolated-target']),
           releaseSeatOnExit: Boolean(flags['release-seat']),
@@ -560,6 +561,7 @@ async function runCli(argv = process.argv) {
           model: flags.model || null,
           brief: flags.brief ? String(flags.brief) : '',
           cleanReset: Boolean(flags['clean-reset']),
+          newSession: Boolean(flags['new-session']),
         });
         process.stdout.write(`${JSON.stringify(res)}\n`);
         return 0;

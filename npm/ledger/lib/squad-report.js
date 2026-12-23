@@ -143,6 +143,20 @@ function readReportFile(reportPath, reportsDir) {
   };
 }
 
+/** Limits the supervisor enforces, plus the habits that keep a worker inside them. */
+function turnLimitRules({ maxRuntimeSec, idleMaxSec, canCommit }) {
+  if (!maxRuntimeSec || !idleMaxSec) return [];
+  const mins = (sec) => `${Math.max(1, Math.round(sec / 60))} min`;
+  return [
+    `- Each turn is limited to ${mins(maxRuntimeSec)}; ${mins(idleMaxSec)} without output counts as a hang and ends the turn. A running command prints nothing until it returns.`,
+    '- Run builds or tests that may exceed 5 min in the background with output redirected to a git-ignored log, poll it with sleeps of 60s or less, and read the real exit code. Stop background processes before finishing.',
+    canCommit
+      ? '- Commit work in progress on your branch after each meaningful step; uncommitted work is hard to recover if the turn ends.'
+      : null,
+    '- Record key findings, failed approaches, and the next step as `MemoryNote` events; they are handed to the next turn.',
+  ].filter(Boolean);
+}
+
 function composePrompt({
   ledgerId,
   seat,
@@ -162,6 +176,7 @@ function composePrompt({
   roomSummary,
   resumeHandoff,
   skillFallbackText,
+  limits,
 }) {
   const parts = [];
 
@@ -177,7 +192,7 @@ function composePrompt({
       '- `ledger squad log describe --db "$LEDGER_DB"` (discover event types; add `--type <T>` for field kinds & samples)',
       '- `ledger squad log search --db "$LEDGER_DB" --query "<FTS5>"` (BM25 search across ledger decisions, reviews, reports, errors, and notes)',
       '- `ledger squad log query --db "$LEDGER_DB" --sql "SELECT ... FROM events ..."` (read-only SQL over full event history)',
-      `- \`ledger squad log append --db "$LEDGER_DB" --ledger ${ledgerId} --seat ${seat} --type MemoryNote --data '<json>'\` (record verbatim discoveries without creating repo files)`,
+      `- \`ledger squad log append --db "$LEDGER_DB" --ledger ${ledgerId} --seat ${seat}${item ? ` --item ${item.code}` : ''} --type MemoryNote --data '<json>'\` (record verbatim discoveries without creating repo files)`,
     ].join('\n')
   );
 
@@ -196,6 +211,7 @@ function composePrompt({
       '- Do not start unrelated tasks or weaken CI/lint gates.',
       '- Delete any temporary scratch or probe files before finishing so `git status` stays clean.',
       '- Do NOT create report or memory markdown files on disk (inside OR outside the git repository); return your report ONLY in your final assistant response (LAYER 4).',
+      ...turnLimitRules(limits || {}),
     ].join('\n')
   );
 
@@ -280,6 +296,8 @@ function composeRearmPrompt({
   dbPath,
   itemCode,
   briefText,
+  handoff,
+  limits,
 }) {
   const lines = [
     `[WAKE-UP / RE-ARM attempt ${attempt}/${maxRearms}]`,
@@ -295,10 +313,17 @@ function composeRearmPrompt({
       `Missing required_for_done columns: ${missingColumns.join(', ')} — put them in the verdict's "ext" object`
     );
   }
-  // A re-arm starts a fresh model session, so the original task must travel with it.
+  lines.push(
+    '',
+    'If your earlier work on this task is visible above, continue from it. If not, rely on the task and handoff below.'
+  );
+  // The runner may silently open an empty session, so the original task always travels along.
   if (briefText && briefText.trim()) {
     lines.push('', `Original task${itemCode ? ` (${itemCode})` : ''}:`, briefText.trim());
   }
+  if (handoff && handoff.trim()) lines.push('', 'Handoff from earlier turns:', handoff.trim());
+  const rules = turnLimitRules(limits || {});
+  if (rules.length) lines.push('', 'Operating limits:', ...rules);
   lines.push(
     '',
     'Use the log tools to find relevant information in your event history if needed (NEVER use file read/write tools on `.ledger/` outside your worktree):',
@@ -306,13 +331,25 @@ function composeRearmPrompt({
     '',
     'Action required:',
     '1. Inspect your current worktree (`git status`, `git diff`) — do NOT redo completed work.',
-    '2. Fix the issue above (commit/clean dirty files, revert out-of-scope edits, or fill required fields) OR honestly declare BLOCKED / NEEDS_CONTEXT.',
+    '2. Continue the task and fix the issue above (commit/clean dirty files, revert out-of-scope edits, or fill required fields) OR honestly declare BLOCKED / NEEDS_CONTEXT.',
     '3. End your final assistant response with the concise markdown report and the mandatory ```json verdict block (do NOT write report files to disk; the supervisor harvests and saves it automatically).'
   );
   if (logTail && logTail.trim()) {
     lines.push('', 'Last log lines:', logTail.trim());
   }
   return lines.join('\n') + '\n';
+}
+
+/** Short final turn in the same session, so work and reasoning survive the time limit. */
+function composeWindDownPrompt({ windDownSec, canCommit }) {
+  return [
+    `[WIND-DOWN] This turn reached its time limit. You have about ${Math.max(1, Math.floor(windDownSec / 60))} min to hand over. Do not start new work or long commands.`,
+    canCommit
+      ? '1. Commit work in progress on your current branch (message prefix `wip:`, keeping any trailers the repository requires). Stay inside owned_paths and do not push.'
+      : '1. Do not commit anything.',
+    '2. Reply with a short handoff: what is done, what you verified and the result, approaches that failed and why, and the exact next step.',
+    '3. Include the ```json verdict block only if the whole task is already complete and verified. Otherwise leave it out; you will be resumed.',
+  ].join('\n') + '\n';
 }
 
 module.exports = {
@@ -323,4 +360,5 @@ module.exports = {
   readReportFile,
   composePrompt,
   composeRearmPrompt,
+  composeWindDownPrompt,
 };

@@ -26,6 +26,7 @@ const {
   readReportFile,
   composePrompt,
   composeRearmPrompt,
+  composeWindDownPrompt,
 } = require('./squad-report');
 
 const ROOM_SCOPED_ROLES = new Set(['leader', 'observer', 'planner']);
@@ -318,6 +319,68 @@ function verdictExt(verdict, requiredColumns) {
   return { ...ext, ...((verdict && verdict.ext) || {}) };
 }
 
+const clipText = (text, max) => {
+  const t = String(text || '').trim();
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+};
+
+const canCommit = (st) => st.is_git_repo && !['reviewer', 'auditor', 'judge', 'observer'].includes(st.role);
+
+const turnLimits = (st) => ({
+  maxRuntimeSec: st.max_runtime_sec,
+  idleMaxSec: st.idle_max_sec,
+  canCommit: canCommit(st),
+});
+
+/** Default: 3 min, or none when turns are too short to spare it. An explicit value may use at most half the turn. */
+function resolveWindDownSec(value, maxRuntimeSec) {
+  if (value === null || value === undefined) return maxRuntimeSec >= 900 ? 180 : 0;
+  const sec = Number(value);
+  if (!Number.isFinite(sec) || sec < 0) {
+    throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--wind-down must be a number of seconds >= 0');
+  }
+  return Math.min(sec, Math.floor(maxRuntimeSec / 2));
+}
+
+/** What the next turn needs if the model session is gone: commits, the worker's own handoff, and its notes. */
+function buildHandoff(dirs, st) {
+  const parts = [];
+  if (st.is_git_repo && st.base_sha) {
+    const log = runGit(st.worktree, ['log', '--oneline', '-n', '10', `${st.base_sha}..HEAD`]);
+    if (log.ok && log.stdout) parts.push(`Commits so far:\n${log.stdout}`);
+  }
+  if (st.handoff) parts.push(`Handoff note:\n${st.handoff}`);
+  else if (st.last_messages && st.last_messages.length) {
+    parts.push(`Last messages before the turn ended:\n${st.last_messages.join('\n---\n')}`);
+  }
+  try {
+    const journal = openLogJournal(dirs.eventsDbPath);
+    try {
+      // Notes without an item code count only when written during this run: a seat may serve several items.
+      const rows = journal.db
+        .prepare(
+          `SELECT event FROM events
+           WHERE type = 'MemoryNote'
+             AND json_extract(event, '$.ledger_id') = ? AND json_extract(event, '$.seat') = ?
+             AND (json_extract(event, '$.item_code') = ?
+                  OR (json_extract(event, '$.item_code') IS NULL AND recorded_at >= ?))
+           ORDER BY position DESC LIMIT 5`
+        )
+        .all(st.ledger_id, st.seat, st.item_code || '', Date.parse(st.started_at) || 0);
+      const notes = rows.reverse().map((row) => {
+        const { type: _t, ledger_id: _l, seat: _s, item_code: _i, ...data } = JSON.parse(row.event);
+        return `- ${clipText(typeof data.text === 'string' ? data.text : JSON.stringify(data), 800)}`;
+      });
+      if (notes.length) parts.push(`Your recent notes:\n${notes.join('\n')}`);
+    } finally {
+      journal.close();
+    }
+  } catch {
+    // Notes are optional; an unreadable event log must not block the next turn.
+  }
+  return redactSecrets(parts.join('\n\n'));
+}
+
 function syncMemoryFromLedger(dirs) {
   const journal = openLogJournal(dirs.eventsDbPath);
   try {
@@ -378,6 +441,7 @@ async function squadSpawn(opts) {
     ensureSkill = 'auto',
     idleMaxSec = 900,
     maxRuntimeSec = 3600,
+    windDownSec = null,
     allowNonGit = false,
     isolatedTarget = false,
     releaseSeatOnExit = false,
@@ -390,6 +454,10 @@ async function squadSpawn(opts) {
   if (!seat) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--seat is required');
   if (!worktree) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--worktree is required');
   if (!model) throw new LedgerError(ERROR_CODES.INVALID_INPUT, '--model is required');
+
+  const maxRuntime = Number(maxRuntimeSec) || 3600;
+  const idleMax = Number(idleMaxSec) || 900;
+  const windDown = resolveWindDownSec(windDownSec, maxRuntime);
 
   const absWorktree = path.resolve(worktree);
   if (!fs.existsSync(absWorktree)) {
@@ -656,6 +724,7 @@ async function squadSpawn(opts) {
     roomSummary: roomSummaryText,
     resumeHandoff: opts.resumeHandoff || null,
     skillFallbackText: skillPreflight.fallbackText,
+    limits: turnLimits({ max_runtime_sec: maxRuntime, idle_max_sec: idleMax, is_git_repo: git.isRepo, role }),
   });
   fs.writeFileSync(promptPath, promptContent, 'utf8');
 
@@ -690,8 +759,13 @@ async function squadSpawn(opts) {
     max_retries: Number(maxRetries) || 0,
     max_rearms: Number(maxRearms) || 0,
     ttl_sec: Number(ttlSec) || 1800,
-    idle_max_sec: Number(idleMaxSec) || 900,
-    max_runtime_sec: Number(maxRuntimeSec) || 3600,
+    idle_max_sec: idleMax,
+    max_runtime_sec: maxRuntime,
+    wind_down_sec: windDown,
+    session_id: opts.resumeSessionId || null,
+    resume_session_id: opts.resumeSessionId || null,
+    handoff: null,
+    last_messages: [],
     allow_non_git: Boolean(allowNonGit),
     is_git_repo: Boolean(git.isRepo),
     isolated_target: Boolean(isolatedTarget),
@@ -823,9 +897,14 @@ async function runSupervisorLoop(statePath) {
   let retryCount = 0;
   let currentPromptPath = st.prompt_path;
   let chunkSeq = 0;
-  const runStartMs = Date.now();
   const heartbeatIntervalMs = Number(process.env.LEDGER_SQUAD_HEARTBEAT_MS) ||
     Math.min(Math.max(1000, Math.floor((st.ttl_sec * 1000) / 2)), 300000);
+  // Limits are checked more often than the seat is renewed, so turns end close to their deadline.
+  const guardIntervalMs = Math.min(heartbeatIntervalMs, 10000);
+  // Session to continue; null starts a fresh one. Retries keep the value of the turn they repeat.
+  let resumeId = st.resume_session_id || null;
+  let landing = false;
+  let lastRenewMs = Date.now();
   const retryBackoffBaseMs = Number(process.env.LEDGER_SQUAD_RETRY_BACKOFF_MS) || 15000;
 
   while (true) {
@@ -837,6 +916,7 @@ async function runSupervisorLoop(statePath) {
       promptText,
       promptFile: currentPromptPath,
       outputFormat: st.output_format,
+      sessionId: resumeId,
     });
 
     const childEnv = {
@@ -856,7 +936,10 @@ async function runSupervisorLoop(statePath) {
     }
 
     const logStream = fs.createWriteStream(st.log_path, { flags: 'a' });
-    let lastOutputMs = Date.now();
+    // Per turn: a re-armed worker gets its full time instead of inheriting an expired clock.
+    const turnStartMs = Date.now();
+    let turnSessionId = null;
+    let lastOutputMs = turnStartMs;
     let tailBuf = '';
     let plainBuf = '';
     let plainStdoutAll = '';
@@ -913,6 +996,11 @@ async function runSupervisorLoop(statePath) {
       const lines = (lineRemainder[streamName] + str).split(/\r?\n/);
       lineRemainder[streamName] = lines.pop() || '';
       for (const line of lines) {
+        // The first ID is the worker's own session; later ones could belong to subagents.
+        if (!turnSessionId && streamName === 'stdout' && runner.parseSessionId) {
+          turnSessionId = runner.parseSessionId(line);
+          if (turnSessionId) st.session_id = turnSessionId;
+        }
         const parsedLine = runner.parseLine ? runner.parseLine(line) : null;
         // A runner may map one line to several events; [] means recognized but not worth recording.
         if (Array.isArray(parsedLine) && parsedLine.length === 0) continue;
@@ -952,10 +1040,12 @@ async function runSupervisorLoop(statePath) {
     child.stderr.on('data', (c) => handleChunk('stderr', c));
 
     const flushTimer = setInterval(() => flushPlainChunk('mixed'), 5000);
+    const turnLimitSec = landing ? st.wind_down_sec : st.max_runtime_sec;
     const heartbeatTimer = setInterval(async () => {
+      if (killedByGuard) return;
       const now = Date.now();
       const idleMs = now - lastOutputMs;
-      const runtimeMs = now - runStartMs;
+      const runtimeMs = now - turnStartMs;
       st.last_output_at = new Date(lastOutputMs).toISOString();
 
       if (idleMs >= st.idle_max_sec * 1000) {
@@ -963,13 +1053,24 @@ async function runSupervisorLoop(statePath) {
         await killProcessTree(child.pid, child.pid, 2000);
         return;
       }
-      if (runtimeMs >= st.max_runtime_sec * 1000) {
+      if (
+        !landing &&
+        st.wind_down_sec > 0 &&
+        st.session_id &&
+        runtimeMs >= (st.max_runtime_sec - st.wind_down_sec) * 1000
+      ) {
+        killedByGuard = 'WIND_DOWN';
+        await killProcessTree(child.pid, child.pid, 2000);
+        return;
+      }
+      if (runtimeMs >= turnLimitSec * 1000) {
         killedByGuard = 'TIMED_OUT';
         await killProcessTree(child.pid, child.pid, 2000);
         return;
       }
       // Renew seat ONLY while output has advanced within idle_max_sec
-      if (seatSecret) {
+      if (seatSecret && now - lastRenewMs >= heartbeatIntervalMs) {
+        lastRenewMs = now;
         try {
           const store = new LedgerStore(dirs.dbPath);
           try {
@@ -986,7 +1087,7 @@ async function runSupervisorLoop(statePath) {
         }
       }
       writeJsonAtomic(statePath, st);
-    }, heartbeatIntervalMs);
+    }, guardIntervalMs);
 
     const exitInfo = await new Promise((resolve) => {
       child.on('error', (err) => resolve({ code: 1, signal: null, spawnError: err.message }));
@@ -1030,8 +1131,74 @@ async function runSupervisorLoop(statePath) {
       log_tail: cleanTail.slice(-2048),
     });
 
+    if (assistantTexts.length > 0) {
+      st.last_messages = assistantTexts.slice(-3).map((t) => clipText(redactSecrets(stripAnsi(t)), 800));
+    }
+
+    // 0a. Close to the time limit: stop here and let the same session commit and hand over.
+    if (killedByGuard === 'WIND_DOWN') {
+      const windDownPath = path.join(dirs.promptsDir, `${st.seat}--${st.run_id}-wind-down${st.attempt}.md`);
+      fs.writeFileSync(
+        windDownPath,
+        composeWindDownPrompt({ windDownSec: st.wind_down_sec, canCommit: canCommit(st) }),
+        'utf8'
+      );
+      currentPromptPath = windDownPath;
+      resumeId = st.session_id;
+      landing = true;
+      st.reason = 'turn near its time limit; collecting a handoff';
+      writeJsonAtomic(statePath, st);
+      continue;
+    }
+
+    // 0b. Hand-over turn ended: a finished task is verified as usual, anything else continues as a timeout.
+    let timedOutAfterLanding = false;
+    if (landing) {
+      landing = false;
+      const finished =
+        exitInfo.code === 0 &&
+        assistantTexts.some((t) => {
+          const parsed = parseReportVerdict(redactSecrets(stripAnsi(t)));
+          return parsed.valid && /^DONE/.test(parsed.status);
+        });
+      if (!finished && failureClass !== 'AUTH_ERROR') {
+        timedOutAfterLanding = true;
+        const note = assistantTexts.length ? assistantTexts[assistantTexts.length - 1] : '';
+        st.handoff = note ? clipText(redactSecrets(stripAnsi(note)), 6000) : st.handoff;
+        if (note) {
+          tryJournal(dirs, st, {
+            type: 'HandoffRecorded',
+            ledger_id: st.ledger_id,
+            seat: st.seat,
+            item_code: st.item_code,
+            run_id: st.run_id,
+            attempt: st.attempt,
+            text: st.handoff,
+          });
+        }
+      }
+    }
+
+    // 0c. The session cannot be continued: repeat the same prompt, which carries the task, in a fresh one.
+    if (!timedOutAfterLanding && resumeId && (failureClass === 'SESSION_LOST' || failureClass === 'CONTEXT_LIMIT')) {
+      tryJournal(dirs, st, {
+        type: 'SessionReset',
+        ledger_id: st.ledger_id,
+        seat: st.seat,
+        item_code: st.item_code,
+        run_id: st.run_id,
+        session_id: resumeId,
+        reason: failureClass,
+      });
+      resumeId = null;
+      st.session_id = null;
+      writeJsonAtomic(statePath, st);
+      continue;
+    }
+
     // 1. Transient retry (429 / ModelUnavailable)
     if (
+      !timedOutAfterLanding &&
       (failureClass === 'RATE_LIMITED' || failureClass === 'MODEL_UNAVAILABLE') &&
       retryCount < st.max_retries
     ) {
@@ -1047,31 +1214,38 @@ async function runSupervisorLoop(statePath) {
       finalizeState(dirs, statePath, st, 'FAILED_AUTH', seatSecret);
       return;
     }
-    if (failureClass === 'RATE_LIMITED' || failureClass === 'MODEL_UNAVAILABLE') {
+    if (!timedOutAfterLanding && (failureClass === 'RATE_LIMITED' || failureClass === 'MODEL_UNAVAILABLE')) {
       finalizeState(dirs, statePath, st, 'FAILED_QUOTA', seatSecret);
       return;
     }
-    if (failureClass === 'CONTEXT_LIMIT') {
+    if (!timedOutAfterLanding && failureClass === 'CONTEXT_LIMIT') {
       finalizeState(dirs, statePath, st, 'CONTEXT_LIMIT', seatSecret);
       return;
     }
 
     // 3. Stall / Timeout -> re-arm if budget remains
-    if (killedByGuard === 'STALLED' || killedByGuard === 'TIMED_OUT') {
+    if (timedOutAfterLanding || killedByGuard === 'STALLED' || killedByGuard === 'TIMED_OUT') {
+      const guard = killedByGuard === 'STALLED' && !timedOutAfterLanding ? 'STALLED' : 'TIMED_OUT';
+      st.failure_class = guard;
+      st.reason =
+        guard === 'STALLED'
+          ? `no output for ${st.idle_max_sec}s`
+          : `turn reached its ${st.max_runtime_sec}s time limit`;
       tryJournal(dirs, st, {
         type: 'SeatStalled',
         ledger_id: st.ledger_id,
         seat: st.seat,
         item_code: st.item_code,
         run_id: st.run_id,
-        reason: killedByGuard,
+        reason: guard,
       });
       if (st.rearm_count < st.max_rearms) {
         currentPromptPath = triggerRearm(dirs, statePath, st, {
-          reason: `previous turn ${killedByGuard.toLowerCase()} without completing`,
+          reason: `previous turn ended without completing: ${st.reason}`,
           dirtyFiles: gitNow.dirtyFiles,
           logTail: cleanTail.slice(-1500),
         });
+        resumeId = st.session_id;
         continue;
       }
       finalizeState(dirs, statePath, st, 'STALLED', seatSecret);
@@ -1167,6 +1341,7 @@ async function runSupervisorLoop(statePath) {
           missingColumns: missingCols,
           logTail: cleanTail.slice(-1500),
         });
+        resumeId = st.session_id;
         continue;
       }
       finalizeState(dirs, statePath, st, exhaustedState, seatSecret);
@@ -1225,6 +1400,8 @@ function triggerRearm(dirs, statePath, st, details) {
     dbPath: st.db_path,
     itemCode: st.item_code,
     briefText: st.brief_text,
+    handoff: buildHandoff(dirs, st),
+    limits: turnLimits(st),
   });
   fs.writeFileSync(rearmPromptPath, content, 'utf8');
   tryJournal(dirs, st, {
@@ -1234,6 +1411,7 @@ function triggerRearm(dirs, statePath, st, details) {
     item_code: st.item_code,
     run_id: st.run_id,
     attempt: st.rearm_count,
+    session_id: st.session_id,
     reason: details.reason,
     dirty_files: details.dirtyFiles || [],
   });
@@ -1432,6 +1610,7 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
       reason: st.reason || null,
       report_path: st.report_path,
       run_id: st.run_id,
+      session_id: st.session_id || null,
     };
   });
 
@@ -1545,6 +1724,7 @@ async function squadResume({
   model = null,
   brief = '',
   cleanReset = false,
+  newSession = false,
   homeDir = os.homedir(),
   binPath = path.resolve(__dirname, '..', 'bin', 'ledger.js'),
 }) {
@@ -1577,10 +1757,14 @@ async function squadResume({
     `Current HEAD: ${git.headSha || 'none'} | Dirty files: ${git.dirtyFiles.length ? git.dirtyFiles.join(', ') : 'none'}`,
     cleanReset ? 'Worktree was clean-reset before this turn.' : null,
     brief ? `Coordinator guidance: ${brief}` : null,
+    buildHandoff(dirs, prev),
     tail ? `Last log lines:\n${tail}` : null,
   ]
     .filter(Boolean)
     .join('\n');
+
+  // After a clean reset the old session would remember edits that no longer exist.
+  const resumeSessionId = cleanReset || newSession ? null : prev.session_id || null;
 
   appendJournalEvent(dirs, {
     type: 'ResumeTriggered',
@@ -1590,6 +1774,7 @@ async function squadResume({
     prev_run_id: prev.run_id,
     guidance: brief || null,
     clean_reset: Boolean(cleanReset),
+    session_id: resumeSessionId,
   });
 
   return squadSpawn({
@@ -1609,11 +1794,13 @@ async function squadResume({
     maxRearms: prev.max_rearms,
     idleMaxSec: prev.idle_max_sec,
     maxRuntimeSec: prev.max_runtime_sec,
+    windDownSec: prev.wind_down_sec,
     allowNonGit: Boolean(prev.allow_non_git),
     isolatedTarget: prev.isolated_target,
     releaseSeatOnExit: prev.release_seat_on_exit,
     outputFormat: prev.output_format,
     resumeHandoff,
+    resumeSessionId,
     homeDir,
     binPath,
   });
