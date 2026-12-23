@@ -831,13 +831,15 @@ async function squadRunSupervisor(statePath) {
     };
 
     const resolvedBinary = runner.resolveBinary ? runner.resolveBinary() : runner.binary;
+    const promptFd = runner.promptViaStdin ? fs.openSync(currentPromptPath, 'r') : null;
     const child = spawn(resolvedBinary, args, {
       cwd: st.worktree,
       detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [promptFd ?? 'ignore', 'pipe', 'pipe'],
       env: childEnv,
       windowsHide: true,
     });
+    if (promptFd !== null) fs.closeSync(promptFd);
 
     st.worker_pid = child.pid;
     st.worker_pgid = child.pid;
@@ -858,8 +860,11 @@ async function squadRunSupervisor(statePath) {
       const lines = lineRemainder.split(/\r?\n/);
       lineRemainder = lines.pop() || '';
       for (const line of lines) {
-        const parsed = runner.parseLine ? runner.parseLine(line) : null;
-        if (parsed && parsed.text) {
+        const parsedLine = runner.parseLine ? runner.parseLine(line) : null;
+        // A runner may map one line to several events; [] means recognized but not worth recording.
+        if (Array.isArray(parsedLine) && parsedLine.length === 0) continue;
+        const parsedEvents = [].concat(parsedLine || []).filter((p) => p.text);
+        for (const parsed of parsedEvents) {
           if (parsed.kind === 'text') {
             assistantTexts.push(parsed.text);
             if (assistantTexts.length > 50) assistantTexts.shift();
@@ -877,7 +882,8 @@ async function squadRunSupervisor(statePath) {
             chunk_seq: chunkSeq,
             text: redactSecrets(stripAnsi(parsed.text)).slice(0, 16384),
           });
-        } else if (line.trim()) {
+        }
+        if (parsedEvents.length === 0 && line.trim()) {
           if (streamName === 'stdout') {
             plainStdoutAll = (plainStdoutAll + `${line}\n`).slice(-65536);
           }

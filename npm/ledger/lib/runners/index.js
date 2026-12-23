@@ -1,10 +1,12 @@
 'use strict';
 
 const opencode = require('./opencode');
+const claude = require('./claude');
 const mock = require('./mock');
 
 const RUNNERS = Object.freeze({
   opencode,
+  claude,
   mock,
 });
 

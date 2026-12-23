@@ -16,7 +16,7 @@ bindings:
 
 # Ledger Squad Runner — Design Specification (`ledger squad`)
 
-Optional process-lifecycle, ledger-governance, raw-log memory, and recovery layer in `@vanguard-lint/ledger` — **`opencode`-first**, pluggable for future runners (`claude`, `codex`). Zero overhead for users who only use the work ledger; **zero changes to `ledger.db` schema**.
+Optional process-lifecycle, ledger-governance, raw-log memory, and recovery layer in `@vanguard-lint/ledger` — **`opencode`-first**, with a built-in `claude` runner and a pluggable interface for others (`codex`). Zero overhead for users who only use the work ledger; **zero changes to `ledger.db` schema**.
 
 ---
 
@@ -38,7 +38,7 @@ Optional process-lifecycle, ledger-governance, raw-log memory, and recovery laye
 
 ```sh
 ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m>
-                    [--runner opencode] [--role worker|writer|reviewer|tester|leader|observer]
+                    [--runner opencode|claude] [--role worker|writer|reviewer|tester|leader|observer]
                     [--item <code>] [--brief "<txt>" | --prompt-file <p> | --prompt -]
                     [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2]
                     [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off]
@@ -141,7 +141,13 @@ Embeds a zero-dependency plain-JS port of `log-search` (`npm/ledger/lib/log-sear
 ```
 
 - **Security invariants:** never write secrets into `events.sqlite`, `state/`, `prompts/`, `reports/`, or stdout; auto-redact `permit_key_`, `sk-`, `ghp_`, `wlt_`, `lsec_`; validate `report_path` stays under `.ledger/squad/reports/`; never kill PID `0`/`1`/caller PGID.
-- **Pluggable runner (`lib/runners/opencode.js`):** `{ name, binary, buildArgs({ model, promptText }), parseLine?(line), classifyFailure(tail, code, signal) }`. Adding `claude`/`codex` later is one small file.
+- **Pluggable runner (`lib/runners/opencode.js`):** `{ name, binary, buildArgs({ model, promptText }), parseLine?(line), classifyFailure(tail, code, signal) }`. `parseLine` returns one `{ kind, text }`, an array of them, `[]` (recognized, nothing to record), or `null` (treat as plain text). Only `kind: 'text'` is eligible for report harvesting.
+- **Claude runner (`lib/runners/claude.js`):** runs `claude -p --output-format stream-json --verbose`.
+  - Prompt arrives on stdin (`promptViaStdin: true`), so it never hits the Windows argv limit or appears in process listings.
+  - Default permission mode is `acceptEdits` with `ledger` and basic `git` commands allowed. `bypassPermissions` is never a default; an operator must set `LEDGER_CLAUDE_PERMISSION_MODE` explicitly. `LEDGER_CLAUDE_ALLOWED_TOOLS` (comma-separated) appends allow rules such as `Bash(npm test *)`.
+  - Subagent text is journaled as `context` and never harvested as the worker's report.
+  - Failures are classified by named errors, because stream-json UUIDs contain digits such as `429` and `401`.
+  - Requires a signed-in CLI (`claude auth status`); otherwise the seat ends as `FAILED_AUTH` without retry.
 
 ---
 

@@ -1,34 +1,9 @@
 'use strict';
 
-const fs = require('node:fs');
-const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { resolveBinary } = require('./resolve-binary');
 
-function resolveOpencodeBinary() {
-  if (process.platform !== 'win32') return 'opencode';
-  const res = spawnSync('where.exe', ['opencode'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  if (res.status !== 0 || !res.stdout) return 'opencode';
-  const candidates = res.stdout
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const c of candidates) {
-    if (c.toLowerCase().endsWith('.exe') && fs.existsSync(c)) return c;
-    if (c.toLowerCase().endsWith('.cmd') && fs.existsSync(c)) {
-      try {
-        const body = fs.readFileSync(c, 'utf8');
-        const m = body.match(/"%dp0%\\([^"]+\.exe)"/i);
-        if (m) {
-          const resolved = path.join(path.dirname(c), m[1]);
-          if (fs.existsSync(resolved)) return resolved;
-        }
-      } catch {
-        // continue
-      }
-    }
-  }
-  return candidates[0] || 'opencode';
-}
+const resolveOpencodeBinary = () => resolveBinary('opencode');
 
 function extractTextFromJsonEvent(obj) {
   if (!obj || typeof obj !== 'object') return null;

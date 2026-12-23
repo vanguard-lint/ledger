@@ -137,7 +137,7 @@ const GROUP_HELP = Object.freeze({
     'ledger squad — detached worker runner (opencode-first), ledger governance, and log-search agent memory',
     '',
     'Subcommands:',
-    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--allow-non-git] [--isolated-target] [--release-seat]',
+    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode|claude] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--allow-non-git] [--isolated-target] [--release-seat]',
     '  squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]',
     '  squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]',
     '  squad report --ledger <id> --seat <node> [--run <run_id>] [--json]',

@@ -43,9 +43,10 @@ When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evide
 5. **Satisfy completion gates**: before transitioning an item to `done` or `concern`, populate every active custom column marked `required_for_done: true`.
 6. **Use `--file` for long or UTF-8 payloads**: write JSON to a file (or pipe to `--file -`) instead of escaping long text or diacritics inside bash `--json '...'`.
 7. **Resume & renew cleanly**: on restart, run `ledger room read`, `ledger msg inbox`, and `ledger seat list` before mutating so you do not duplicate columns or items. On tasks running longer than 20 minutes, call `ledger seat renew` periodically before committing `done`.
-8. **Dispatch workers with `ledger squad` (when `opencode` is available)**: instead of hand-rolled bash loops for `seat renew` / backgrounding or overflowing a harness's subagent child limit, spawn detached workers via `ledger squad spawn`:
+8. **Dispatch workers with `ledger squad` (when `opencode` or a signed-in `claude` CLI is available)**: instead of hand-rolled bash loops for `seat renew` / backgrounding or overflowing a harness's subagent child limit, spawn detached workers via `ledger squad spawn`:
    - **Coding repos (git worktrees):** `ledger squad spawn --ledger <id> --seat <node> --worktree <dir> --model <provider/model> --role worker|writer|auditor --item <code> --brief "<task>"`
    - **Non-git research / writing workspaces:** add `--allow-non-git` (or `--workspace <dir> --allow-non-git`).
+   - **Claude Code workers:** add `--runner claude --model sonnet` (check `claude auth status` first). Workers run in `acceptEdits` mode with only `ledger` and basic `git` commands pre-approved; widen with `LEDGER_CLAUDE_ALLOWED_TOOLS='Bash(npm test *)'`. Never set `LEDGER_CLAUDE_PERMISSION_MODE=bypassPermissions` without the human's explicit approval.
    - **Room-scoped leader / observer:** `--role leader|observer` may omit `--item`; execution roles MUST bind to `--item <code>` (automatically enforcing `blocked_by`, `owned_paths`, `max_wip_per_node`, `requires_review`, and self-review prohibition).
    - **Monitor, inspect & search memory:** use `ledger squad status`, `ledger squad logs`, `ledger squad report`, `ledger squad resume [--clean-reset]`, and `ledger squad log describe|search|query|append` (raw-log memory in `.ledger/squad/events.sqlite`, zero repo pollution). Never hold a single shell call sleeping `>120s` (poll in short intervals or scheduled ticks) and never read `.ledger/` files directly from inside a worker worktree.
 9. **Verify replay**: run `ledger room replay --ledger <id>` after workflow completion to confirm `ledger_event` reproduces `ledger_item` identically.
@@ -102,8 +103,8 @@ ledger skill check [--global]
 ledger skill install [--global] [--agents auto|all|agents|claude|gemini]
 ledger skill update [--global]
 
-# 8. squad — detached opencode runner, ledger governance, and log-search agent memory
-ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief "<txt>"]
+# 8. squad — detached opencode/claude runner, ledger governance, and log-search agent memory
+ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--runner opencode|claude] [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief "<txt>"]
 ledger squad status --ledger <id> [--seat <node>] [--format table|json]
 ledger squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]
 ledger squad report --ledger <id> --seat <node> [--run <run_id>] [--json]
