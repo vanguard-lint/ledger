@@ -170,6 +170,7 @@ function composePrompt({
   reportPath,
   brief,
   item,
+  items,
   requiredColumns,
   ownedPaths,
   unreadMessages,
@@ -218,19 +219,41 @@ function composePrompt({
   // LAYER 3 — TASK BRIEF, LEDGER STATE & INBOX
   const l3 = ['[LAYER 3 — TASK BRIEF, LEDGER STATE & INBOX]'];
   if (brief) l3.push(brief.trim());
-  if (item) {
+  const boundList = Array.isArray(items) && items.length > 0 ? items : item ? [item] : [];
+  if (boundList.length === 1) {
+    const single = boundList[0];
     l3.push(
       '',
-      `Bound Item: ${item.code} (${item.item_id}) — ${item.title}`,
-      `Status: ${item.status} | Assignee: ${item.assignee_node_id || 'unassigned'} | requires_review: ${Boolean(item.requires_review)}`,
-      item.description ? `Description: ${item.description}` : null,
-      item.refs && item.refs.pending_review_sha
-        ? `Pending review SHA: ${item.refs.pending_review_sha}`
+      `Bound Item: ${single.code} (${single.item_id}) — ${single.title}`,
+      `Status: ${single.status} | Assignee: ${single.assignee_node_id || 'unassigned'} | requires_review: ${Boolean(single.requires_review)}`,
+      single.description ? `Description: ${single.description}` : null,
+      single.refs && single.refs.pending_review_sha
+        ? `Pending review SHA: ${single.refs.pending_review_sha}`
         : null,
       requiredColumns && requiredColumns.length > 0
         ? `Required columns for DONE: ${requiredColumns.join(', ')}`
         : null
     );
+  } else if (boundList.length > 1) {
+    const remaining = boundList.filter((it) => it.status !== 'done');
+    const doneCount = boundList.length - remaining.length;
+    l3.push(
+      '',
+      `Assigned Items (${boundList.length} total, ${doneCount} done, ${remaining.length} remaining):`,
+      'You are assigned ONLY these items (update_scope: assigned). Work through ALL remaining assigned items sequentially, transitioning each `todo -> doing -> done` (or `blocked`/`concern`) in the ledger. Do NOT declare DONE until every assigned item is finished.'
+    );
+    const preview = remaining.slice(0, 40);
+    for (const it of preview) {
+      l3.push(`- ${it.code} (${it.status}) — ${it.title}`);
+    }
+    if (remaining.length > preview.length) {
+      l3.push(
+        `- ... and ${remaining.length - preview.length} more assigned item(s) through ${remaining[remaining.length - 1].code} (use \`ledger item get --item <code>\` to inspect each)`
+      );
+    }
+    if (requiredColumns && requiredColumns.length > 0) {
+      l3.push(`Required columns for DONE: ${requiredColumns.join(', ')}`);
+    }
   }
   if (unreadMessages && unreadMessages.length > 0) {
     l3.push('', 'Unread Ledger Messages:');
@@ -291,6 +314,7 @@ function composeRearmPrompt({
   dirtyFiles,
   outOfScopeFiles,
   missingColumns,
+  remainingItems,
   logTail,
   reportPath,
   dbPath,
@@ -311,6 +335,13 @@ function composeRearmPrompt({
   if (missingColumns && missingColumns.length) {
     lines.push(
       `Missing required_for_done columns: ${missingColumns.join(', ')} — put them in the verdict's "ext" object`
+    );
+  }
+  if (remainingItems && remainingItems.length) {
+    const shown = remainingItems.slice(0, 20).map((it) => `${it.code} (${it.status})`).join(', ');
+    const more = remainingItems.length > 20 ? ` (+${remainingItems.length - 20} more)` : '';
+    lines.push(
+      `Remaining unfinished assigned items (${remainingItems.length}): ${shown}${more} — finish and mark them done before declaring DONE`
     );
   }
   lines.push(

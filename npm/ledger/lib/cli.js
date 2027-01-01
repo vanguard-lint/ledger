@@ -137,7 +137,7 @@ const GROUP_HELP = Object.freeze({
     'ledger squad — detached worker runner (opencode-first), ledger governance, and log-search agent memory',
     '',
     'Subcommands:',
-    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode|claude] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--wind-down 180] [--allow-non-git] [--isolated-target] [--release-seat]',
+    '  squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--role worker|writer|reviewer|auditor|leader|observer] [--item <code> | --items <c1,c2|ITEM-1..ITEM-5>] [--brief <txt> | --prompt-file <p> | --prompt -] [--runner opencode|claude] [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2] [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off] [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--wind-down 180] [--allow-non-git] [--isolated-target] [--release-seat]',
     '  squad status --ledger <id> [--seat <node>] [--idle-warn 300] [--format table|json]',
     '  squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]',
     '  squad report --ledger <id> --seat <node> [--run <run_id>] [--json]',
@@ -146,7 +146,7 @@ const GROUP_HELP = Object.freeze({
     '  squad log    query    --sql "SELECT ... FROM events ..." [--from <p>] [--through <p>]',
     '  squad log    append   --type <T> --data \'<json>\' [--ledger <id>] [--seat <node>] [--item <code>]',
     '  squad stop   --ledger <id> --seat <node> [--grace 5] [--release-seat]',
-    '  squad resume --ledger <id> --seat <node> [--model <m>] [--brief <txt>] [--clean-reset] [--new-session]',
+    '  squad resume --ledger <id> --seat <node> [--model <m>] [--brief <txt>] [--add-items <c1,c2|ITEM-1..ITEM-5>] [--clean-reset] [--new-session]',
     '',
   ],
 });
@@ -263,7 +263,8 @@ function parseArgs(argv) {
     return { cmd: mapped, group: first, flags };
   }
   // Legacy flat command alias (backward-compatible)
-  const flags = parseFlags(args.slice(1));
+  const flags = parseFlags(first.startsWith('-') ? args : args.slice(1));
+  if (flags.help) return { cmd: 'help', group: null, flags };
   return { cmd: first, group: null, flags };
 }
 
@@ -283,8 +284,22 @@ function parseOptionalActorFlag(raw) {
   return parseActorFlag(raw);
 }
 
+function getDbPath(flags) {
+  if (typeof flags.db === 'string' && flags.db.length > 0) return flags.db;
+  if (typeof process.env.LEDGER_DB === 'string' && process.env.LEDGER_DB.length > 0) {
+    return process.env.LEDGER_DB;
+  }
+  return '.ledger/ledger.db';
+}
+
 function getSecretFlag(flags) {
   if (typeof flags.secret === 'string' && flags.secret.length > 0) return flags.secret;
+  if (
+    typeof process.env.LEDGER_SEAT_SECRET === 'string' &&
+    process.env.LEDGER_SEAT_SECRET.length > 0
+  ) {
+    return process.env.LEDGER_SEAT_SECRET;
+  }
   if (typeof process.env.LEDGER_SECRET === 'string' && process.env.LEDGER_SECRET.length > 0) {
     return process.env.LEDGER_SECRET;
   }
@@ -293,7 +308,7 @@ function getSecretFlag(flags) {
 
 function readJsonFileOrStdin(filePath) {
   const raw = filePath === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(filePath, 'utf8');
-  return JSON.parse(raw);
+  return JSON.parse(raw.replace(/^\uFEFF/, ''));
 }
 
 function parseJsonFlag(flags, hint) {
@@ -454,8 +469,12 @@ async function runCli(argv = process.argv) {
     }
   }
 
+  if (!flags.ledger && typeof process.env.LEDGER_ID === 'string' && process.env.LEDGER_ID.length > 0) {
+    flags.ledger = process.env.LEDGER_ID;
+  }
+
   if (cmd.startsWith('squad-')) {
-    const dbPath = flags.db || '.ledger/ledger.db';
+    const dbPath = getDbPath(flags);
     try {
       if (cmd === 'squad-_run') {
         await squadRunSupervisor(flags.state);
@@ -483,6 +502,7 @@ async function runCli(argv = process.argv) {
           role: flags.role || 'worker',
           ttlSec: flags.ttl !== undefined ? Number(flags.ttl) : 1800,
           itemRef: flags.item || null,
+          itemsRef: flags.items || null,
           brief,
           promptFile: flags['prompt-file'] || null,
           envFile: flags['env-file'] || null,
@@ -560,6 +580,7 @@ async function runCli(argv = process.argv) {
           seat: flags.seat,
           model: flags.model || null,
           brief: flags.brief ? String(flags.brief) : '',
+          addItemsRef: flags['add-items'] || null,
           cleanReset: Boolean(flags['clean-reset']),
           newSession: Boolean(flags['new-session']),
         });
@@ -620,7 +641,7 @@ async function runCli(argv = process.argv) {
     }
   }
 
-  const dbPath = flags.db || '.ledger/ledger.db';
+  const dbPath = getDbPath(flags);
   let store;
   try {
     store = new LedgerStore(dbPath);

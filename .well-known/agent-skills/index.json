@@ -8,7 +8,7 @@
       "type": "skill-md",
       "description": "Event-sourced SQLite work ledger for coordinating multi-agent workflows (orchestrator, team, council), with a detached opencode/claude worker runner.",
       "url": "https://raw.githubusercontent.com/vanguard-lint/ledger/main/skills/ledger/SKILL.md",
-      "digest": "sha256:f604066b73d697f3b41902f3866f16ecae940aa15dcf7dc4b3584cafbbfc2139",
+      "digest": "sha256:1fcd60e7d9b0ea40acf04fb7624fe8909634a81ba26af117bb887aeb58cfae7a",
       "references": [
         {
           "path": "references/adversarial-evolution.md",

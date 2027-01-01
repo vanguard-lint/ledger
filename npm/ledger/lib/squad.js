@@ -420,6 +420,79 @@ function resolveItem(store, ledgerId, itemRef) {
   return { snap, item };
 }
 
+function resolveItemRefs(snap, ledgerId, itemRef, itemsRef) {
+  const rawTokens = [];
+  const pushTokens = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const entry of val) pushTokens(entry);
+      return;
+    }
+    for (const tok of String(val).split(',')) {
+      const trimmed = tok.trim();
+      if (trimmed) rawTokens.push(trimmed);
+    }
+  };
+  pushTokens(itemRef);
+  pushTokens(itemsRef);
+  if (rawTokens.length === 0) return [];
+
+  const resolved = [];
+  const seen = new Set();
+  const addItem = (it) => {
+    if (!seen.has(it.item_id)) {
+      seen.add(it.item_id);
+      resolved.push(it);
+    }
+  };
+
+  for (const token of rawTokens) {
+    const rangeMatch = token.match(/^([A-Za-z][A-Za-z0-9_-]*?)-(\d+)\.\.(?:([A-Za-z][A-Za-z0-9_-]*?)-)?(\d+)$/);
+    if (rangeMatch) {
+      const prefix = rangeMatch[1];
+      const endPrefix = rangeMatch[3] || prefix;
+      if (endPrefix !== prefix) {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_INPUT,
+          `mismatched item range prefixes in "${token}"`
+        );
+      }
+      const start = Number(rangeMatch[2]);
+      const end = Number(rangeMatch[4]);
+      if (end < start) {
+        throw new LedgerError(
+          ERROR_CODES.INVALID_INPUT,
+          `invalid item range "${token}": end must be >= start`
+        );
+      }
+      const prefixRe = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(\\d+)$`);
+      const matched = [];
+      for (const it of snap.items) {
+        const m = String(it.code || '').match(prefixRe);
+        if (!m) continue;
+        const num = Number(m[1]);
+        if (num >= start && num <= end) matched.push({ num, item: it });
+      }
+      if (matched.length === 0) {
+        throw new LedgerError(
+          ERROR_CODES.NOT_FOUND,
+          `no items matched range "${token}" in ledger ${ledgerId}`
+        );
+      }
+      matched.sort((a, b) => a.num - b.num);
+      for (const entry of matched) addItem(entry.item);
+      continue;
+    }
+
+    const item = snap.items.find((it) => it.code === token || it.item_id === token);
+    if (!item) {
+      throw new LedgerError(ERROR_CODES.NOT_FOUND, `item not found in ledger ${ledgerId}: ${token}`);
+    }
+    addItem(item);
+  }
+  return resolved;
+}
+
 async function squadSpawn(opts) {
   const {
     dbPath,
@@ -431,6 +504,7 @@ async function squadSpawn(opts) {
     role = 'worker',
     ttlSec = 1800,
     itemRef = null,
+    itemsRef = null,
     brief = '',
     promptFile = null,
     envFile = null,
@@ -516,6 +590,8 @@ async function squadSpawn(opts) {
   let seatSecret;
   let seatRecord;
   let boundItem = null;
+  let boundItems = [];
+  let allOwnedPaths = [];
   let requiredColumns = [];
   let unreadMessages = [];
   let roomSummaryText = '';
@@ -530,51 +606,65 @@ async function squadSpawn(opts) {
     }
 
     const isRoomScoped = ROOM_SCOPED_ROLES.has(role);
-    if (!isRoomScoped && !itemRef) {
+    boundItems = resolveItemRefs(snap, ledgerId, itemRef, itemsRef);
+    if (!isRoomScoped && boundItems.length === 0) {
       throw new LedgerError(
         ERROR_CODES.INVALID_INPUT,
-        `--item is required for execution role "${role}" (only leader/observer may spawn at room scope)`
+        `--item is required (or --items) for execution role "${role}" (only leader/observer may spawn at room scope)`
       );
     }
 
-    if (itemRef) {
-      const resolved = resolveItem(store, ledgerId, itemRef);
-      boundItem = resolved.item;
-      if (boundItem.status === 'done') {
+    let unfinishedItems = [];
+    if (boundItems.length > 0) {
+      unfinishedItems = boundItems.filter((it) => it.status !== 'done');
+      if (unfinishedItems.length === 0) {
         throw new LedgerError(
           ERROR_CODES.CONFLICT,
-          `item ${boundItem.code} is already done; cannot spawn worker`
+          boundItems.length === 1
+            ? `item ${boundItems[0].code} is already done; cannot spawn worker`
+            : `all ${boundItems.length} bound items are already done; cannot spawn worker`
         );
       }
+      boundItem = unfinishedItems[0];
 
-      // Check blocked_by
-      const blockers = Array.isArray(boundItem.blocked_by) ? boundItem.blocked_by : [];
-      const unmet = [];
-      for (const b of blockers) {
-        const target = snap.items.find((it) => it.code === b || it.item_id === b);
-        if (!target || target.status !== 'done') unmet.push(b);
-      }
-      if (unmet.length > 0) {
-        throw new LedgerError(
-          ERROR_CODES.CONFLICT,
-          `item ${boundItem.code} is blocked by unfinished item(s): ${unmet.join(', ')}`
-        );
-      }
-
-      if (REVIEW_ROLES.has(role)) {
-        if (boundItem.assignee_node_id && boundItem.assignee_node_id === seat) {
-          throw new LedgerError(
-            ERROR_CODES.FORBIDDEN,
-            `self-review forbidden: seat "${seat}" is the assignee of ${boundItem.code}`
-          );
+      const ownedSet = new Set();
+      for (const it of unfinishedItems) {
+        // Check blocked_by
+        const blockers = Array.isArray(it.blocked_by) ? it.blocked_by : [];
+        const unmet = [];
+        for (const b of blockers) {
+          const target = snap.items.find((x) => x.code === b || x.item_id === b);
+          if (!target || target.status !== 'done') unmet.push(b);
         }
-      } else {
-        if (boundItem.assignee_node_id && boundItem.assignee_node_id !== seat) {
+        if (unmet.length > 0) {
           throw new LedgerError(
             ERROR_CODES.CONFLICT,
-            `item ${boundItem.code} is assigned to "${boundItem.assignee_node_id}", not "${seat}"; retry with --seat ${boundItem.assignee_node_id}, or have the leader set.assignee_node_id with "ledger item update"`
+            `item ${it.code} is blocked by unfinished item(s): ${unmet.join(', ')}`
           );
         }
+
+        if (REVIEW_ROLES.has(role)) {
+          if (it.assignee_node_id && it.assignee_node_id === seat) {
+            throw new LedgerError(
+              ERROR_CODES.FORBIDDEN,
+              `self-review forbidden: seat "${seat}" is the assignee of ${it.code}`
+            );
+          }
+        } else {
+          if (it.assignee_node_id && it.assignee_node_id !== seat) {
+            throw new LedgerError(
+              ERROR_CODES.CONFLICT,
+              `item ${it.code} is assigned to "${it.assignee_node_id}", not "${seat}"; retry with --seat ${it.assignee_node_id}, or have the leader set.assignee_node_id with "ledger item update"`
+            );
+          }
+          for (const p of Array.isArray(it.owned_paths) ? it.owned_paths : []) {
+            ownedSet.add(p);
+          }
+        }
+      }
+
+      allOwnedPaths = [...ownedSet];
+      if (!REVIEW_ROLES.has(role)) {
         // Check max_wip_per_node
         if (snap.ledger.max_wip_per_node) {
           const doingCount = snap.items.filter(
@@ -591,11 +681,10 @@ async function squadSpawn(opts) {
           }
         }
         // Check owned_paths overlap with other RUNNING seats
-        const itemPaths = Array.isArray(boundItem.owned_paths) ? boundItem.owned_paths : [];
-        if (itemPaths.length > 0) {
+        if (allOwnedPaths.length > 0) {
           for (const st of existingStates) {
             if (st.seat === seat || !isStateLive(st)) continue;
-            if (ownedPathsOverlap(itemPaths, st.owned_paths || [])) {
+            if (ownedPathsOverlap(allOwnedPaths, st.owned_paths || [])) {
               throw new LedgerError(
                 ERROR_CODES.CONFLICT,
                 `owned_paths overlap between ${boundItem.code} and live seat "${st.seat}"`
@@ -650,24 +739,38 @@ async function squadSpawn(opts) {
       fs.writeFileSync(secretFile, seatSecret, { mode: 0o600 });
     }
 
-    // Auto-claim item if unassigned or todo (for non-reviewer execution roles)
-    if (boundItem && !REVIEW_ROLES.has(role) && (!boundItem.assignee_node_id || boundItem.status === 'todo')) {
-      const setObj = {};
-      if (!boundItem.assignee_node_id) setObj.assignee_node_id = seat;
-      if (boundItem.status === 'todo') setObj.status = 'doing';
-      const updated = store.ledgerUpdateItem({
-        ledger_id: ledgerId,
-        actor: { type: 'system', id: 'squad' },
-        idempotency_key: `squad-claim-${seat}-${boundItem.code}-${Date.now()}`,
-        item_id: boundItem.item_id,
-        expected_version: boundItem.version,
-        set: setObj,
-        note: `claimed by squad spawn (${seat})`,
-      });
-      boundItem = updated.item;
+    // Auto-assign all unfinished bound items to seat (so strict update_scope: assigned works
+    // for multi-item batches), and move the first unfinished item todo -> doing.
+    if (boundItems.length > 0 && !REVIEW_ROLES.has(role)) {
+      const updatedById = new Map();
+      for (const it of unfinishedItems) {
+        const isFirst = boundItem && it.item_id === boundItem.item_id;
+        const setObj = {};
+        if (!it.assignee_node_id) setObj.assignee_node_id = seat;
+        if (isFirst && it.status === 'todo') setObj.status = 'doing';
+        if (Object.keys(setObj).length > 0) {
+          const updated = store.ledgerUpdateItem({
+            ledger_id: ledgerId,
+            actor: { type: 'system', id: 'squad' },
+            idempotency_key: `squad-claim-${seat}-${it.code}-${Date.now()}`,
+            item_id: it.item_id,
+            expected_version: it.version,
+            set: setObj,
+            note: `claimed by squad spawn (${seat})`,
+          });
+          updatedById.set(it.item_id, updated.item);
+        }
+      }
+      if (updatedById.size > 0) {
+        boundItems = boundItems.map((it) => updatedById.get(it.item_id) || it);
+        if (boundItem && updatedById.has(boundItem.item_id)) {
+          boundItem = updatedById.get(boundItem.item_id);
+        }
+      }
     }
 
-    // Unread inbox messages for this seat or item
+    // Unread inbox messages for this seat or any bound item
+    const boundItemIds = new Set(boundItems.map((it) => it.item_id));
     const inbox = store.readInbox({
       ledger_id: ledgerId,
       node_id: seat,
@@ -678,7 +781,7 @@ async function squadSpawn(opts) {
       (m) =>
         m.to_node_id === seat ||
         m.to_node_id === '*' ||
-        (boundItem && m.item_id === boundItem.item_id)
+        (m.item_id && boundItemIds.has(m.item_id))
     );
 
     const summary = store.summarizeRoom({ ledger_id: ledgerId, stalled_mins: 30 });
@@ -718,8 +821,9 @@ async function squadSpawn(opts) {
     reportPath,
     brief: briefText,
     item: boundItem,
+    items: boundItems,
     requiredColumns,
-    ownedPaths: boundItem ? boundItem.owned_paths || [] : [],
+    ownedPaths: allOwnedPaths,
     unreadMessages,
     roomSummary: roomSummaryText,
     resumeHandoff: opts.resumeHandoff || null,
@@ -743,6 +847,7 @@ async function squadSpawn(opts) {
     head_sha: git.headSha,
     item_code: boundItem ? boundItem.code : null,
     item_id: boundItem ? boundItem.item_id : null,
+    item_codes: boundItems.map((it) => it.code),
     skill_source: skillPreflight.source,
   });
 
@@ -777,8 +882,10 @@ async function squadSpawn(opts) {
     head_sha: git.headSha,
     item_id: boundItem ? boundItem.item_id : null,
     item_code: boundItem ? boundItem.code : null,
-    owned_paths: boundItem ? boundItem.owned_paths || [] : [],
-    requires_review: boundItem ? Boolean(boundItem.requires_review) : false,
+    item_ids: boundItems.map((it) => it.item_id),
+    item_codes: boundItems.map((it) => it.code),
+    owned_paths: allOwnedPaths,
+    requires_review: boundItems.some((it) => Boolean(it.requires_review)),
     required_columns: requiredColumns,
     db_path: dirs.dbPath,
     events_db_path: dirs.eventsDbPath,
@@ -833,6 +940,7 @@ async function squadSpawn(opts) {
     role,
     run_id: runId,
     item: boundItem ? boundItem.code : null,
+    items: boundItems.map((it) => it.code),
     supervisor_pid: latest.supervisor_pid || child.pid,
     pid: latest.worker_pid,
     pgid: latest.worker_pgid,
@@ -1293,22 +1401,35 @@ async function runSupervisorLoop(statePath) {
     st.out_of_scope_files = outOfScope;
 
     let missingCols = [];
-    if (
-      rep.parsed.valid &&
-      rep.parsed.status === 'DONE' &&
-      st.item_id &&
-      st.required_columns &&
-      st.required_columns.length > 0
-    ) {
-      const store = new LedgerStore(dirs.dbPath);
-      try {
-        const { item } = resolveItem(store, st.ledger_id, st.item_id);
-        const mergedExt = { ...(item.ext || {}), ...verdictExt(rep.parsed.verdict, st.required_columns) };
-        missingCols = st.required_columns.filter(
-          (k) => mergedExt[k] === undefined || mergedExt[k] === null || mergedExt[k] === ''
-        );
-      } finally {
-        store.close();
+    let remainingItems = [];
+    const isMultiItem = Array.isArray(st.item_ids) && st.item_ids.length > 1;
+    if (rep.parsed.valid && rep.parsed.status === 'DONE' && !REVIEW_ROLES.has(st.role)) {
+      if (isMultiItem && !st.requires_review) {
+        const store = new LedgerStore(dirs.dbPath);
+        try {
+          const snap = store.ledgerRead({ ledger_id: st.ledger_id, include_archived: false });
+          const byId = new Map(snap.items.map((it) => [it.item_id, it]));
+          for (const id of st.item_ids) {
+            const it = byId.get(id);
+            if (!it) continue;
+            if (it.status === 'todo' || it.status === 'doing') {
+              remainingItems.push({ code: it.code, status: it.status });
+            }
+          }
+        } finally {
+          store.close();
+        }
+      } else if (st.item_id && st.required_columns && st.required_columns.length > 0) {
+        const store = new LedgerStore(dirs.dbPath);
+        try {
+          const { item } = resolveItem(store, st.ledger_id, st.item_id);
+          const mergedExt = { ...(item.ext || {}), ...verdictExt(rep.parsed.verdict, st.required_columns) };
+          missingCols = st.required_columns.filter(
+            (k) => mergedExt[k] === undefined || mergedExt[k] === null || mergedExt[k] === ''
+          );
+        } finally {
+          store.close();
+        }
       }
     }
 
@@ -1327,6 +1448,10 @@ async function runSupervisorLoop(statePath) {
     ) {
       rearmReason = `declared ${rep.parsed.status} with ${gitNow.dirtyFiles.length} uncommitted file(s)`;
       exhaustedState = 'EXITED_DIRTY';
+    } else if (remainingItems.length > 0) {
+      const preview = remainingItems.slice(0, 10).map((it) => it.code).join(', ');
+      rearmReason = `declared DONE with ${remainingItems.length} assigned item(s) still unfinished: ${preview}`;
+      exhaustedState = 'GIVEUP_NO_REPORT';
     } else if (missingCols.length > 0) {
       rearmReason = `declared DONE while missing required_for_done columns: ${missingCols.join(', ')}`;
       exhaustedState = 'GIVEUP_NO_REPORT';
@@ -1340,6 +1465,7 @@ async function runSupervisorLoop(statePath) {
           dirtyFiles: gitNow.dirtyFiles,
           outOfScopeFiles: outOfScope,
           missingColumns: missingCols,
+          remainingItems,
           logTail: cleanTail.slice(-1500),
         });
         resumeId = st.session_id;
@@ -1396,6 +1522,7 @@ function triggerRearm(dirs, statePath, st, details) {
     dirtyFiles: details.dirtyFiles || [],
     outOfScopeFiles: details.outOfScopeFiles || [],
     missingColumns: details.missingColumns || [],
+    remainingItems: details.remainingItems || [],
     logTail: details.logTail || '',
     reportPath: st.report_path,
     dbPath: st.db_path,
@@ -1467,18 +1594,21 @@ function syncTerminalOutcomeToLedger(dirs, st, verdict, seatSecret) {
       if (Object.keys(setObj).length > 0) {
         try {
           const { item: curItem } = resolveItem(store, st.ledger_id, st.item_id);
-          store.ledgerUpdateItem({
-            ledger_id: st.ledger_id,
-            actor: { type: 'system', id: 'squad' },
-            idempotency_key: `squad-finish-${st.run_id}`,
-            item_id: st.item_id,
-            expected_version: curItem.version,
-            set: setObj,
-            note: `${verdict.status}: ${verdict.summary || verdict.blocker || st.report_path}`.slice(
-              0,
-              1000
-            ),
-          });
+          const isMulti = Array.isArray(st.item_ids) && st.item_ids.length > 1;
+          if (!(isMulti && curItem.status === 'done')) {
+            store.ledgerUpdateItem({
+              ledger_id: st.ledger_id,
+              actor: { type: 'system', id: 'squad' },
+              idempotency_key: `squad-finish-${st.run_id}`,
+              item_id: st.item_id,
+              expected_version: curItem.version,
+              set: setObj,
+              note: `${verdict.status}: ${verdict.summary || verdict.blocker || st.report_path}`.slice(
+                0,
+                1000
+              ),
+            });
+          }
         } catch (err) {
           // The item may have changed concurrently; keep the worker's outcome but say why the board lags.
           st.reason = `ledger item not updated: ${err.message}`;
@@ -1592,6 +1722,22 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
       resolvedState = git.dirtyFiles.length > 0 ? 'DEAD_DIRTY' : 'STOPPED';
     }
     const item = st.item_id ? itemsById.get(st.item_id) : null;
+    const isMulti = Array.isArray(st.item_ids) && st.item_ids.length > 1;
+    let itemDisplay = item ? `${item.code} (${item.status})` : st.item_code || '-';
+    let itemsDone = null;
+    let itemsTotal = null;
+    if (isMulti) {
+      itemsTotal = st.item_ids.length;
+      itemsDone = 0;
+      let activeItem = null;
+      for (const id of st.item_ids) {
+        const it = itemsById.get(id);
+        if (!it) continue;
+        if (it.status === 'done') itemsDone += 1;
+        else if (!activeItem && it.status === 'doing') activeItem = it;
+      }
+      itemDisplay = `${itemsDone}/${itemsTotal} done${activeItem ? ` (${activeItem.code})` : ''}`;
+    }
     const git = fs.existsSync(st.worktree) ? getGitInfo(st.worktree) : { headSha: st.head_sha, dirtyFiles: [] };
     return {
       seat: st.seat,
@@ -1600,7 +1746,8 @@ function squadStatus({ dbPath, ledgerId, seat = null, idleWarnSec = 300, format 
       pid: live ? st.worker_pid || st.supervisor_pid : null,
       idle_sec: idleSec,
       rearms: `${st.rearm_count}/${st.max_rearms}`,
-      item: item ? `${item.code} (${item.status})` : st.item_code || '-',
+      item: itemDisplay,
+      ...(isMulti ? { items_done: itemsDone, items_total: itemsTotal } : {}),
       dirty: git.dirtyFiles.length,
       head: git.headSha || '-',
       summary:
@@ -1724,6 +1871,7 @@ async function squadResume({
   seat,
   model = null,
   brief = '',
+  addItemsRef = null,
   cleanReset = false,
   newSession = false,
   homeDir = os.homedir(),
@@ -1778,6 +1926,14 @@ async function squadResume({
     session_id: resumeSessionId,
   });
 
+  const priorItems =
+    Array.isArray(prev.item_codes) && prev.item_codes.length > 0
+      ? prev.item_codes
+      : prev.item_code || prev.item_id
+        ? [prev.item_code || prev.item_id]
+        : [];
+  const combinedItems = addItemsRef ? [...priorItems, addItemsRef] : priorItems;
+
   return squadSpawn({
     dbPath: dirs.dbPath,
     ledgerId: ledgerId || prev.ledger_id,
@@ -1787,7 +1943,8 @@ async function squadResume({
     runnerName: prev.runner,
     role: prev.role,
     ttlSec: prev.ttl_sec,
-    itemRef: prev.item_code || prev.item_id,
+    itemRef: combinedItems.length === 1 ? combinedItems[0] : null,
+    itemsRef: combinedItems.length > 1 ? combinedItems : null,
     brief: prev.brief_text || brief,
     envFile: prev.env_file,
     fallbackModels: prev.fallback_models || [],

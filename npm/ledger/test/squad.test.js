@@ -708,4 +708,183 @@ test('supervisor auto-harvests report and verdict from final NDJSON assistant me
   assert.ok(search.hits.length >= 1);
 });
 
+test('multi-item --items batch assigns all items under strict assigned scope, guards premature DONE, supports resume after anchor done and --add-items', async () => {
+  const tmp = mkTmpDir('ledger-squad-multi-');
+  const dbPath = path.join(tmp, '.ledger', 'ledger.db');
+  const ws = path.join(tmp, 'research-batch');
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  const { ledger } = createRoomWithItems(dbPath, {
+    items: [
+      { title: 'Author 1' },
+      { title: 'Author 2' },
+      { title: 'Author 3' },
+      { title: 'Author 4 (unassigned)' },
+    ],
+  });
+
+  // Attempt 1: finishes only ITEM-001 (using env vars LEDGER_DB/LEDGER_ID/LEDGER_SEAT_SECRET without --db/--ledger/--secret)
+  // and tries to mutate unassigned ITEM-004 (must be denied!) then prematurely declares DONE.
+  // Attempt 2 (re-arm): finishes ITEM-002 and ITEM-003 and declares DONE.
+  const counterFile = path.join(tmp, 'attempt.txt');
+  const multiScript = writeMockRunner(
+    tmp,
+    `
+    const fs = require('node:fs');
+    const { spawnSync } = require('node:child_process');
+    const counterPath = ${JSON.stringify(counterFile)};
+    const binPath = ${JSON.stringify(BIN_PATH)};
+    const attempt = fs.existsSync(counterPath) ? Number(fs.readFileSync(counterPath, 'utf8')) + 1 : 1;
+    fs.writeFileSync(counterPath, String(attempt));
+
+    const runLedger = (args) =>
+      spawnSync(process.execPath, [binPath, ...args], {
+        env: process.env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+
+    const markDone = (code, keyPrefix) => {
+      const got = JSON.parse(runLedger(['item', 'get', '--item', code]).stdout).item;
+      let ver = got.version;
+      if (got.status === 'todo') {
+        const r1 = runLedger([
+          'item', 'update', '--item', got.item_id, '--key', keyPrefix + '-doing',
+          '--json', JSON.stringify({ expected_version: ver, set: { status: 'doing' } }),
+        ]);
+        if (r1.status !== 0) throw new Error('doing failed ' + code + ': ' + r1.stderr);
+        ver = JSON.parse(r1.stdout).item.version;
+      }
+      const r2 = runLedger([
+        'item', 'update', '--item', got.item_id, '--key', keyPrefix + '-done',
+        '--json', JSON.stringify({ expected_version: ver, set: { status: 'done' } }),
+      ]);
+      if (r2.status !== 0) throw new Error('done failed ' + code + ': ' + r2.stderr);
+    };
+
+    if (attempt === 1) {
+      // Verify strict assigned scope: unassigned ITEM-004 must be rejected with permission_denied
+      const item4 = JSON.parse(runLedger(['item', 'get', '--item', 'ITEM-004']).stdout).item;
+      const bad = runLedger([
+        'item', 'update', '--item', item4.item_id, '--key', 'forbidden-4',
+        '--json', JSON.stringify({ expected_version: item4.version, set: { status: 'doing' } }),
+      ]);
+      if (bad.status === 0 || !bad.stderr.includes('permission_denied')) {
+        throw new Error('expected ITEM-004 permission_denied, got status=' + bad.status + ' stderr=' + bad.stderr);
+      }
+      markDone('ITEM-001', 'a1-i1');
+      console.log(JSON.stringify({ type: 'text', part: { type: 'text', text: '# Premature\\n\\n\`\`\`json\\n{"status":"DONE","summary":"only finished ITEM-001"}\\n\`\`\`' } }));
+    } else if (attempt === 2) {
+      markDone('ITEM-002', 'a2-i2');
+      markDone('ITEM-003', 'a2-i3');
+      console.log(JSON.stringify({ type: 'text', part: { type: 'text', text: '# Complete\\n\\n\`\`\`json\\n{"status":"DONE","summary":"finished ITEM-001..ITEM-003"}\\n\`\`\`' } }));
+    } else {
+      markDone('ITEM-004', 'a3-i4');
+      console.log(JSON.stringify({ type: 'text', part: { type: 'text', text: '# Extended\\n\\n\`\`\`json\\n{"status":"DONE","summary":"finished added ITEM-004"}\\n\`\`\`' } }));
+    }
+    `
+  );
+  process.env.LEDGER_MOCK_RUNNER_SCRIPT = multiScript;
+
+  const spawned = await squadSpawn({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-batch',
+    worktree: ws,
+    model: 'mock/v1',
+    runnerName: 'mock',
+    role: 'worker',
+    itemsRef: 'ITEM-001..ITEM-003',
+    allowNonGit: true,
+    maxRearms: 2,
+    ensureSkill: 'off',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  assert.deepEqual(spawned.items, ['ITEM-001', 'ITEM-002', 'ITEM-003']);
+
+  const res = await waitForTerminal(dbPath, ledger.ledger_id, 'w-batch', 20000);
+  assert.equal(res.state, 'DONE');
+  assert.equal(res.rearms, '1/2');
+  assert.equal(res.items_done, 3);
+  assert.equal(res.items_total, 3);
+  assert.match(res.item, /^3\/3 done/);
+
+  // Resuming when all 3 items are done must be rejected
+  await assert.rejects(
+    () =>
+      squadResume({
+        dbPath,
+        ledgerId: ledger.ledger_id,
+        seat: 'w-batch',
+        homeDir: fakeHome,
+        binPath: BIN_PATH,
+      }),
+    /all 3 bound items are already done/
+  );
+
+  // Resuming with --add-items ITEM-004 extends the assigned batch and completes it
+  const resumed = await squadResume({
+    dbPath,
+    ledgerId: ledger.ledger_id,
+    seat: 'w-batch',
+    addItemsRef: 'ITEM-004',
+    homeDir: fakeHome,
+    binPath: BIN_PATH,
+  });
+  assert.deepEqual(resumed.items, ['ITEM-001', 'ITEM-002', 'ITEM-003', 'ITEM-004']);
+  const res2 = await waitForTerminal(dbPath, ledger.ledger_id, 'w-batch', 20000);
+  assert.equal(res2.state, 'DONE');
+  assert.equal(res2.items_done, 4);
+  assert.equal(res2.items_total, 4);
+});
+
+test('CLI strips UTF-8 BOM from JSON files and runs --help without creating .ledger', () => {
+  const tmp = mkTmpDir('ledger-cli-bom-');
+  const dbPath = path.join(tmp, 'sub', 'ledger.db');
+  const emptyCwd = path.join(tmp, 'clean-cwd');
+  fs.mkdirSync(emptyCwd, { recursive: true });
+
+  // --help with unknown group or leading flags must not create .ledger in cwd
+  const helpRes = spawnSync(process.execPath, [BIN_PATH, '--db', dbPath, '--help'], {
+    cwd: emptyCwd,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(helpRes.status, 0);
+  assert.equal(fs.existsSync(path.join(emptyCwd, '.ledger')), false);
+  assert.equal(fs.existsSync(dbPath), false);
+
+  // UTF-8 BOM in --columns-file is accepted cleanly
+  const bomColsPath = path.join(tmp, 'cols-bom.json');
+  fs.writeFileSync(
+    bomColsPath,
+    '\uFEFF[{"key":"author","label":"Author","type":"text","description":"Author name"}]',
+    'utf8'
+  );
+  const createRes = spawnSync(
+    process.execPath,
+    [
+      BIN_PATH,
+      'room',
+      'create',
+      '--db',
+      dbPath,
+      '--workflow',
+      'wf-bom',
+      '--run',
+      'r1',
+      '--columns-file',
+      bomColsPath,
+    ],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  assert.equal(createRes.status, 0, createRes.stderr);
+  const created = JSON.parse(createRes.stdout);
+  assert.ok(created.ledger_id);
+});
+
+
 

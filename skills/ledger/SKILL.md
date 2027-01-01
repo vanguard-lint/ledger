@@ -44,7 +44,7 @@ When an agent bootstraps a room on behalf of a human, always pre-seed `dod_evide
 6. **Use `--file` for long or UTF-8 payloads**: write JSON to a file (or pipe to `--file -`) instead of escaping long text or diacritics inside bash `--json '...'`.
 7. **Resume & renew cleanly**: on restart, run `ledger room read`, `ledger msg inbox`, and `ledger seat list` before mutating so you do not duplicate columns or items. On tasks running longer than 20 minutes, call `ledger seat renew` periodically before committing `done`.
 8. **Dispatch workers with `ledger squad` (when `opencode` or a signed-in `claude` CLI is available)**: instead of hand-rolled bash loops for `seat renew` / backgrounding or overflowing a harness's subagent child limit, spawn detached workers via `ledger squad spawn`:
-   - **Coding repos (git worktrees):** `ledger squad spawn --ledger <id> --seat <node> --worktree <dir> --model <provider/model> --role worker|writer|auditor --item <code> --brief "<task>"`
+   - **Coding repos (git worktrees):** `ledger squad spawn --ledger <id> --seat <node> --worktree <dir> --model <provider/model> --role worker|writer|auditor --item <code> --brief "<task>"` (or `--items ITEM-001..ITEM-058` / `--items ITEM-1,ITEM-2` to bind an explicit assigned batch while keeping strict `update_scope: assigned`; extend later with `squad resume --add-items <codes|range>`)
    - **Non-git research / writing workspaces:** add `--allow-non-git` (or `--workspace <dir> --allow-non-git`).
    - **Required columns:** workers report them in the verdict's `ext` (e.g. `"ext": {"dod_evidence": "..."}`). If a seat ends in `GIVEUP_NO_REPORT` or `STOPPED`, read `reason` in `ledger squad status --format json` first.
    - **opencode memory:** workers start a private server by default. For 3+ parallel workers, run one `opencode serve` and export `LEDGER_OPENCODE_SERVER=<url>` and `OPENCODE_PASSWORD` before spawning.
@@ -107,7 +107,7 @@ ledger skill install [--global] [--agents auto|all|agents|claude|gemini]
 ledger skill update [--global]
 
 # 8. squad — detached opencode/claude runner, ledger governance, and log-search agent memory
-ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--runner opencode|claude] [--role worker|writer|reviewer|auditor|leader|observer] [--item <code>] [--brief "<txt>"] [--max-runtime 3600] [--wind-down 180] [--idle-max 900] [--max-rearms 2]
+ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m> [--runner opencode|claude] [--role worker|writer|reviewer|auditor|leader|observer] [--item <code> | --items <c1,c2|ITEM-1..ITEM-5>] [--brief "<txt>"] [--max-runtime 3600] [--wind-down 180] [--idle-max 900] [--max-rearms 2]
 ledger squad status --ledger <id> [--seat <node>] [--format table|json]
 ledger squad logs   --ledger <id> --seat <node> [--tail 80] [--grep <pat>]
 ledger squad report --ledger <id> --seat <node> [--run <run_id>] [--json]
@@ -116,5 +116,5 @@ ledger squad log    search   --query "<FTS5>" [--type <T>] [--limit <n>]
 ledger squad log    query    --sql "SELECT ... FROM events ..."
 ledger squad log    append   --type <T> --data '<json>' [--ledger <id>] [--seat <node>] [--item <code>]
 ledger squad stop   --ledger <id> --seat <node> [--release-seat]
-ledger squad resume --ledger <id> --seat <node> [--clean-reset] [--new-session] [--brief "<txt>"]
+ledger squad resume --ledger <id> --seat <node> [--add-items <c1,c2|ITEM-1..ITEM-5>] [--clean-reset] [--new-session] [--brief "<txt>"]
 ```

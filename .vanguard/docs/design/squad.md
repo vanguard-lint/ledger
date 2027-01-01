@@ -35,12 +35,12 @@ Optional process-lifecycle, ledger-governance, raw-log memory, and recovery laye
 ## 2. Two-Tier Autonomy & CLI Surface
 
 - **`--role leader | observer`:** Room-scoped (`--item` optional). Leader plans, creates items, and freely uses its own harness subagents **or** calls `ledger squad spawn --item ...` for isolated worktree workers.
-- **Execution roles (`worker`, `writer`, `reviewer`, `tester`):** Must bind to `--item <code>` (enforcing §3).
+- **Execution roles (`worker`, `writer`, `reviewer`, `tester`):** Must bind to `--item <code>` or `--items <codes|range>` (enforcing §3).
 
 ```sh
 ledger squad spawn  --ledger <id> --seat <node> --worktree <dir> --model <m>
                     [--runner opencode|claude] [--role worker|writer|reviewer|tester|leader|observer]
-                    [--item <code>] [--brief "<txt>" | --prompt-file <p> | --prompt -]
+                    [--item <code> | --items <c1,c2|ITEM-1..ITEM-5>] [--brief "<txt>" | --prompt-file <p> | --prompt -]
                     [--env-file <p>] [--require-env K1,K2] [--fallback-models m1,m2]
                     [--max-retries 2] [--max-rearms 2] [--ensure-skill auto|user|prompt|off]
                     [--ttl 1800] [--idle-max 900] [--max-runtime 3600] [--wind-down 180]
@@ -53,8 +53,10 @@ ledger squad log    search   --query "<FTS5>" [--type <T>] [--from <p>] [--throu
 ledger squad log    query    --sql "SELECT ... FROM events ..." [--from <p>] [--through <p>]
 ledger squad log    append   --type <T> --data '<json>' [--ledger <id>] [--seat <node>] [--item <code>]
 ledger squad stop   --ledger <id> --seat <node> [--grace 5] [--release-seat]
-ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] [--clean-reset] [--new-session]
+ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] [--add-items <c1,c2|ITEM-1..ITEM-5>] [--clean-reset] [--new-session]
 ```
+
+CLI convenience fallbacks: `--db` falls back to `LEDGER_DB` (then `.ledger/ledger.db`), `--ledger` falls back to `LEDGER_ID`, and `--secret` falls back to `LEDGER_SEAT_SECRET` / `LEDGER_SECRET`. JSON payload files (`--file`, `--columns-file`) strip a leading UTF-8 BOM. `--help` never initializes or opens a database.
 
 ---
 
@@ -63,7 +65,7 @@ ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] 
 | Table & Columns | Fail-Closed Rule (`spawn` & `_run`) |
 | --- | --- |
 | `ledger` + `ledger_seat` | Refuse if `ledger.status !== 'open'`. Join/reuse seat via `store.joinSeat` (enforces `max_seats`, `role_limits`, single `leader`, `max_ttl_sec`). Reject execution spawn if seat's `doing` items ≥ `max_wip_per_node`. |
-| `ledger_item` (`code`, `assignee_node_id`, `status`, `blocked_by`) | Execution roles require active, non-`done` `--item`, all `blocked_by` items `done`, and `assignee_node_id` matching `--seat` (or `NULL` → auto-claim & `todo → doing`). |
+| `ledger_item` (`code`, `assignee_node_id`, `status`, `blocked_by`) | Execution roles require active `--item` or `--items` (comma list / `PREFIX-start..end` range) with at least one non-`done` item; every unfinished bound item must have all `blocked_by` items `done` and `assignee_node_id` matching `--seat` (or `NULL` → auto-assigned to `--seat` so the worker keeps strict `update_scope: assigned`, with the first unfinished item moved `todo → doing`). |
 | `ledger_item.owned_paths` | **Pre-spawn:** block if another `RUNNING` seat owns overlapping `owned_paths`. **Prompt:** inject allowed paths. **Post-exit:** check `git diff --name-only <base_sha>..HEAD`; out-of-scope edits → re-arm / `SCOPE_VIOLATION`. |
 | `ledger_column` (`required_for_done = 1`) | Before accepting `DONE`, verify all required columns are populated in `ledger_item.ext` or verdict; missing → re-arm. |
 | `ledger_item.requires_review` + `ledger_item_review` | When `requires_review = 1`: writer stays `doing` with `refs.pending_review_sha` + notifies `leader`/`reviewer` via `ledger_message`. `--role reviewer` **forbids self-review** (`seat !== assignee_node_id`) and records `approve \| reject` into `ledger_item_review`. |
@@ -87,7 +89,7 @@ ledger squad resume --ledger <id> --seat <node> [--model <m>] [--brief "<txt>"] 
 ### 4.2 Verdict Parsing & Bounded Re-Arm Loop
 
 - **Parser:** extracts last fenced ```` ```json ```` block; falls back to markdown-stripped `STATUS: <TOKEN>` (tolerates `**DONE**`, bullets).
-- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt that repeats the original brief up to `--max-rearms` (default `2`).
+- **Auto wake-up (re-arm):** If `opencode` exits `0` with missing/invalid report, uncommitted files on `DONE`, `owned_paths` violation, missing `required_for_done` fields, unfinished items remaining in a multi-item `--items` batch on `DONE`, or hits `--idle-max`, `_run` re-spawns with a short targeted Re-Arm Prompt that repeats the original brief (and remaining item codes) up to `--max-rearms` (default `2`). `squad status` displays batch progress (`done/total`) for multi-item seats.
 - **Required columns:** the prompt's verdict template lists `required_for_done` columns under `ext`. Squad also accepts them at the verdict's top level, and writes them with the status change so the item can close.
 - **Visible reasons:** `squad status` exposes `reason` (why a worker was re-armed or gave up, why a ledger item was not updated, or the supervisor error). A supervisor error ends the run as `STOPPED` / `DEAD_DIRTY` with `failure_class: SUPERVISOR_ERROR`; a busy event log never stops a worker.
 - **Session continuity:** the runner reports its session ID (`parseSessionId`), and re-arms and `squad resume` continue that session (`opencode run --session`, `claude --resume`) so reasoning survives.
